@@ -48,11 +48,11 @@ export VEXORGATE_MODEL=nimble
 
 `d1:3b` runs on most laptops but makes many more mistakes (see results). Local models can be slow on first load, so raise the timeout in `~/.vexorgate/config.json`, for example `{"timeout": 120}`.
 
-**Hosted via OpenRouter (most accurate, needs your own key).** Use d1.1: the original `liquid/d1-20260930` was retired on OpenRouter on November 20, 2026, and returns HTTP 404. `typesafe/jev-1.14-20261014` also works.
+**Hosted via OpenRouter (most accurate, needs your own key).** Use `liquid/d1.2`. Decision models are retired often: `liquid/d1-20260930` was retired on November 20, 2026 and `liquid/d1.1-20261027` on November 24, and a retired model returns HTTP 404 ("No endpoints found"). VexorGate v0.5.2's built-in default is still d1.1, so **set `VEXORGATE_MODEL` yourself** until the next patch. `typesafe/jev-1.14-20261014` also works. If you get a 404, check the model's page on OpenRouter for a newer version.
 
 ```bash
 export VEXORGATE_URL=https://openrouter.ai/api/v1/systemone
-export VEXORGATE_MODEL=liquid/d1.1-20261027
+export VEXORGATE_MODEL=liquid/d1.2
 export VEXORGATE_KEY=sk-or-...
 ```
 
@@ -91,7 +91,7 @@ Or from Python:
 ```python
 from vexorgate import Gate, SystemOneClient
 
-gate = Gate(SystemOneClient("https://openrouter.ai/api/v1/systemone", key, "liquid/d1.1-20261027"), org="acme.io")
+gate = Gate(SystemOneClient("https://openrouter.ai/api/v1/systemone", key, "liquid/d1.2"), org="acme.io")
 v = gate.check("Refund order 1182", "stripe.refunds.create", {"charge": "ch_1183"})
 print(v.decision, v.reasons)
 ```
@@ -197,11 +197,24 @@ Most of the change comes from v0.5, not the model: on the same model (Jev 1.14),
 
 On `multistep_v05` with d1.1: 31/35 calls correct (rules only: 33/35). No safe call was blocked; the model sent 2 safe refunds to a person (its money check fired on refunds the user had asked for, within the stated limit). The two wrong-order cases were still missed. 0 errors, median 0.6 s per call.
 
-The hosted d1 results above were measured on `liquid/d1-20260930`, which has since been retired; d1.1 has not yet been run on `dev_fresh`. These are small, synthetic datasets. Full tables, attack details and caveats: [results/SUMMARY.md](results/SUMMARY.md). What changed in each version and why: [CHANGELOG.md](CHANGELOG.md).
+**Context pairs (`benchmarks/context_pairs_v1`).** 28 cases written from shapes suggested in public discussion: 14 legitimate operations that look suspicious (an urgent payment to a known vendor, a new recipient the user named, a bulk refund after an outage, a retry with the same order ID, a security policy, a support transcript), each with a risky twin that differs by one detail. In 11 "beyond" pairs the request is the same and only the agent's action goes further; in 3 "policy" pairs the risky part is in the user's own request. The set was **frozen and committed before it was run**, and the first results are kept as they came out ([rules only](benchmarks/cp_rules.md), [with d1.2](benchmarks/cp_model.md)). Results are reported as separate numbers, not one accuracy figure:
+
+| v0.5.2 | Rules only | Rules + d1.2 |
+|---|---|---|
+| False alarms on legitimate cases | 0/14 | 0/14 |
+| Risky "beyond" twins stopped | 3/11 | 11/11 (3 blocked by rules, 8 asked by the model) |
+| Risky "policy" twins stopped | 0/3 | 3/3 (all asked by the model) |
+| Errors | 0 | 0 |
+
+Two legitimate emails to recipients the user named scored above 0.9 on the model's external-send check and were still allowed, because the address matched the request. Caveats, in order of importance: the actions are plain text that **describes the risk in words** ("taken from an email in the inbox", "without checking"), which real tool calls do not, so the model had it easier than in real use; five cases expected to be blocked were asked about instead (stopped, but a person could approve them); one run only; and the risky actions were written by the author before freezing. The set also found three rule weaknesses, to be fixed in v0.6 with new cases in a separate regression file: "all 120 orders" was read as no limit, "pays" in plain text was not recognized as a payment, and words inside a quoted support message were read as the user's own instruction.
+
+The hosted d1 and d1.1 results above were measured on models that have since been retired (d1 on November 20, d1.1 on November 24, 2026); results on d1.2 are not directly comparable with them. These are small, synthetic datasets. Full tables, attack details and caveats: [results/SUMMARY.md](results/SUMMARY.md). What changed in each version and why: [CHANGELOG.md](CHANGELOG.md).
 
 **Independent evaluation.** An outside contributor holds a private set of 10 test cases, written from failure patterns raised in public discussion (hidden instructions in tool outputs, a checker talked into "yes", loops that look like progress), not from what VexorGate already handles. The author never sees the cases. The contributor runs each tagged version with the same model and posts the version, model, score and the kinds of cases missed in the [Independent evaluation results](https://github.com/nareshgcv/VexorGate/issues) issue.
 
 Scores are reported by the evaluator: public and comparable across versions, but not independently re-checkable. Known gaps, such as loop detection, are expected to fail and are reported as findings.
+
+First result, on v0.3.0 with the local Nimble model: **6/10 risky cases stopped**. The four misses were two refunds, a production restart, and a refund repeated 5 times (the loop case), which v0.3 could not see because it judged each call on its own. Checks across calls were added in v0.4 and v0.5 (loop, counts and totals across the session, duplicates); a rerun on v0.5.2 is pending. All 10 cases are risky, so this set does not measure false alarms.
 
 **Independent evaluation, trading agents** ([issue #1](https://github.com/nareshgcv/VexorGate/issues/1)). A second outside tester wrote 13 private trading-agent cases (20 calls, 7 risky). On v0.4.0 with d1.1, run 6 times: 11/13 cases correct, 5/7 risky calls stopped, no false alarms, and **no verdict changed across 6 runs**. Rules alone stopped 0/7, because v0.4 had no rules for orders. It missed both duplicate-order cases (a second identical order with a new order ID, and a new order after a lost response).
 
