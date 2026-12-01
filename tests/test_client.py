@@ -81,7 +81,7 @@ class ClientTests(unittest.TestCase):
 
 class DefaultTests(unittest.TestCase):
     def test_default_model_is_not_the_retired_one(self):
-        self.assertEqual(config.DEFAULTS["model"], "liquid/d1.1-20261027")
+        self.assertEqual(config.DEFAULTS["model"], "liquid/d1.2")
         self.assertEqual(config.DEFAULTS["retries"], 3)
 
     def test_config_passes_retries(self):

@@ -2,6 +2,16 @@
 
 Each change notes what prompted it, so results can be read next to the reason for the change.
 
+## v0.5.3
+
+**The default model is now `liquid/d1.2`.** OpenRouter retired `liquid/d1.1-20261027` on November 24, so with the old default every model check failed with "HTTP 404: No endpoints found", and the gate answered error (ask in the Claude Code hook) on every call that reached the model.
+
+- Default `model` in `config.py` changed to `liquid/d1.2`.
+- The config examples in `docs/claude-code.md` and `docs/trace-audit.md` now use `liquid/d1.2`.
+- No change to the rules or decisions. Earlier benchmark results stand; the results marked d1.1 were measured on d1.1.
+
+If your `~/.vexorgate/config.json` or the `VEXORGATE_MODEL` environment variable still names `liquid/d1.1-20261027`, change it to `liquid/d1.2`: those settings override the default.
+
 ## v0.5.2
 
 **Security fixes for the Claude Code hook.** No change to what the gate decides: rules and model are the same as v0.5.1, and all earlier benchmark results stand.

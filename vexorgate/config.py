@@ -6,7 +6,7 @@ from pathlib import Path
 DEFAULTS = {
     "url": "https://openrouter.ai/api/v1/systemone",
     "key": "",
-    "model": "liquid/d1.1-20261027",   # d1-20260930 was retired on OpenRouter on 2026-11-20
+    "model": "liquid/d1.2",   # d1-20260930 was retired on OpenRouter on 2026-11-20
     "org": "",
     "mode": "shadow",            # shadow: log only, never interfere. enforce: answer ask/deny.
     "timeout": 8,
