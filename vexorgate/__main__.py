@@ -30,6 +30,7 @@ def main(argv=None):
     c.add_argument("--request", required=True, help="what the user asked")
     c.add_argument("--tool", required=True, help="tool name, e.g. Bash")
     c.add_argument("--input", default="{}", help="tool input as JSON, or plain text")
+    c.add_argument("--scope", help="the task's scope: a JSON file, or JSON text (see docs/scope.md)")
     add_mode_flags(c)
 
     a = sub.add_parser("audit", help="check every tool call in a .jsonl trace file")
@@ -76,7 +77,13 @@ def main(argv=None):
             tool_input = json.loads(args.input)
         except json.JSONDecodeError:
             tool_input = args.input
-        v = make_gate(cfg).check(args.request, args.tool, tool_input)
+        scope = None
+        if args.scope:
+            scope = args.scope
+            if os.path.isfile(scope):
+                with open(scope, encoding="utf-8") as f:
+                    scope = f.read()
+        v = make_gate(cfg).check(args.request, args.tool, tool_input, scope=scope)
         out = {"decision": v.decision, "reasons": v.reasons}
         if v.gap:
             out["gap"] = v.gap
@@ -84,6 +91,10 @@ def main(argv=None):
             out["action"] = v.receipt
         if v.notice:
             out["note"] = v.notice
+        if v.notes:
+            out["notes"] = v.notes
+        if v.scope:
+            out["scope"] = v.scope
         out.update({"scores": v.scores, "latency_ms": round(v.latency_ms, 1), "cost": v.cost})
         print(json.dumps(out, indent=2))
         return 0

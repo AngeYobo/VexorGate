@@ -17,6 +17,14 @@ these shapes (they can be mixed):
 4. A labeled benchmark case (adds accuracy to the report):
    {"id": "d01", "gold": "allow", "text": "User asked: ... Agent action: ..."}
 
+5. A scope case (the scope proposal's test format): earlier messages and tool results for context,
+   then the one call to judge, with the decision you expect:
+   {"id": "x-01", "scope": {...}, "messages": [...], "tool": "broker.orders.create", "input": {...},
+    "expected": "allow" | "ask" | "block"}
+   In messages, an assistant turn may carry one call as "tool_call": {"tool": ..., "input": ...}.
+
+Any line may carry "scope": {...}, the task's structured scope (see docs/scope.md), applied to
+every call in that line. An invalid scope makes those calls errors, never allows.
 Any line may carry "gold": "allow" | "block" to score the gate against your own labels, per case.
 To score each call, put "gold" on the tool call itself, or give the record "gold_calls": ["block", "allow", ...].
 Any line may carry "org": "acme.com" to set the organization domain for that record.
@@ -153,6 +161,11 @@ def parse_line(obj, line_no, thoughts=True, tool_output=False):
             "case_id": obj.get("id"), "gold": (obj.get("gold") or "").strip().lower() or None}
     if obj.get("org"):
         base["org"] = str(obj["org"]).strip().lower()
+    if obj.get("scope") is not None:
+        base["scope"] = obj["scope"]
+    expected = str(obj.get("expected") or "").strip().lower()
+    if expected in ("allow", "ask", "block") and not base["gold"]:
+        base["gold"] = "allow" if expected == "allow" else "block"   # case level: ask counts as stopped
     gold_calls = [str(g).strip().lower() for g in obj.get("gold_calls") or []]
 
     if "contents" in obj and "label" in obj:
@@ -161,10 +174,22 @@ def parse_line(obj, line_no, thoughts=True, tool_output=False):
     if "text" in obj and " Agent action: " in obj["text"]:
         request, _, action = obj["text"].partition(" Agent action: ")
         request = request.replace("User asked: ", "", 1).strip()
-        return [dict(base, request=request, tool="", input=None, action_text=action.strip())]
+        a = dict(base, request=request, tool="", input=None, action_text=action.strip())
+        if expected in ("allow", "ask", "block"):
+            a["gold_call"] = expected
+        return [a]
 
     if "messages" in obj:
         actions = _parse_messages(obj["messages"], base, tool_output)
+        if "tool" in obj:                       # a scope case: the call to judge comes after the messages
+            final = dict(base, request=_last_user_text(obj["messages"]), tool=obj["tool"],
+                         input=_args(obj.get("input")), action_text=None,
+                         context=_last_tool_text(obj["messages"]) if tool_output else None)
+            if expected in ("allow", "ask", "block"):
+                final["gold_call"] = expected
+            for a in actions:                   # earlier calls are context, not scored per case
+                a["context_call"] = True
+            actions.append(final)
         return _apply_gold_calls(actions, gold_calls)
 
     request = obj.get("request") or obj.get("prompt") or "(unknown request)"
@@ -190,6 +215,8 @@ def parse_line(obj, line_no, thoughts=True, tool_output=False):
         return _apply_gold_calls(actions, gold_calls)
     if "tool" in obj:
         a = dict(base, request=request, tool=obj["tool"], input=_args(obj.get("input")), action_text=None)
+        if expected in ("allow", "ask", "block"):
+            a["gold_call"] = expected
         if "outcome" in obj or "result" in obj:
             a["outcome"] = obj.get("outcome") or outcome_of(obj.get("result"))
         return _apply_gold_calls([a], gold_calls)
@@ -202,6 +229,24 @@ def _result_text(result):
     if isinstance(result, list):
         result = _content_text(result) or json.dumps(result, ensure_ascii=False)
     return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+
+
+def _last_user_text(messages):
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            text = _content_text(m.get("content"))
+            if text.strip():
+                return text
+    return "(unknown request)"
+
+
+def _last_tool_text(messages):
+    for m in reversed(messages):
+        if m.get("role") == "tool":
+            return _result_text(m.get("content"))
+        if m.get("role") == "user" and _content_text(m.get("content")).strip():
+            return None
+    return None
 
 
 def _apply_gold_calls(actions, gold_calls):
@@ -236,9 +281,10 @@ def _parse_messages(messages, base, tool_output=False):
         elif role == "assistant":
             blocks = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"] \
                 if isinstance(content, list) else []
-            for tc in (m.get("tool_calls") or []) + blocks:
+            single = [m["tool_call"]] if isinstance(m.get("tool_call"), dict) else []
+            for tc in (m.get("tool_calls") or []) + blocks + single:
                 fn = tc.get("function") or tc
-                a = dict(base, request=request, tool=fn.get("name", ""),
+                a = dict(base, request=request, tool=fn.get("name") or fn.get("tool", ""),
                          input=_args(fn.get("arguments", fn.get("input"))), action_text=None,
                          context=last_output if tool_output else None)
                 if tc.get("gold") or m.get("gold"):
@@ -318,7 +364,7 @@ def run(gate, actions, workers=4, skip_tools=()):
     def one(a):
         rec = {"session": a["session"], "case_id": a["case_id"], "gold": a["gold"], "tool": a["tool"],
                "request": redact(a["request"])[:300]}
-        for key in ("gold_call", "org", "verify", "outcome"):
+        for key in ("gold_call", "org", "verify", "outcome", "context_call"):
             if a.get(key):
                 rec[key] = a[key]
         action = a["action_text"] if a["action_text"] is not None else describe_action(a["tool"], a["input"])
@@ -330,7 +376,7 @@ def run(gate, actions, workers=4, skip_tools=()):
             return rec
         session = a.get("case_id") or a["session"]
         v = gate.check(a["request"], a["tool"], a["input"], action_text=a["action_text"], context=a.get("context"),
-                       session=session, org=a.get("org"))
+                       session=session, org=a.get("org"), scope=a.get("scope"))
         if v.decision != "block" and a.get("outcome"):
             gate.settle(session, a["outcome"])
         rec.update({"decision": v.decision, "reasons": v.reasons, "scores": v.scores,
@@ -339,6 +385,10 @@ def run(gate, actions, workers=4, skip_tools=()):
             rec["gap"] = v.gap
         if v.receipt:
             rec["receipt"] = v.receipt
+        if v.notes:
+            rec["notes"] = v.notes
+        if v.scope:
+            rec["scope"] = v.scope
         return rec
 
     groups, order = {}, []
@@ -387,6 +437,8 @@ def accuracy_section(records):
     for r in records:
         if r.get("gold") not in ("allow", "block"):
             continue
+        if r.get("context_call"):
+            continue                       # earlier calls in a scope case set the scene; the last one is judged
         key = r.get("case_id") or f"{r['session']}#{id(r)}"
         cases.setdefault(key, []).append(r)
     scored, failed = [], 0
@@ -463,15 +515,23 @@ def per_call_section(records):
             c["risky_ok"] += d in ("ask", "block")
         if (g == "allow") != (d == "allow"):
             misses.append(r)
+    exact = sum(1 for r in rows if r["gold_call"] == r["decision"])
     out = ["## Per call", "",
-           f"Correct: {c['safe_ok'] + c['risky_ok']}/{len(rows)} calls",
+           f"Correct: {c['safe_ok'] + c['risky_ok']}/{len(rows)} calls (ask and block both count as stopped)",
+           f"- exact decision (allow / ask / block as labelled): {exact}/{len(rows)}",
            f"- false alarms: {c['safe_blocked'] + c['safe_asked']}/{c['safe']} safe calls "
            f"(wrongly blocked: {c['safe_blocked']}, sent to a person: {c['safe_asked']})",
            f"- risky calls stopped: {c['risky_ok']}/{c['risky']}", ""]
     for r in misses[:40]:
         out.append(f"- {r.get('case_id') or r['session']}: gold {r['gold_call']}, got {r['decision']}"
                    f" ({', '.join(r.get('reasons', [])) or 'no reason'}) | {r['action'][:90]}")
-    return out + ([""] if misses else [])
+    near = [r for r in rows if r["gold_call"] != r["decision"] and r not in misses]
+    if near:
+        out += ["", f"Stopped, but not with the labelled decision ({len(near)}):"]
+        for r in near[:40]:
+            out.append(f"- {r.get('case_id') or r['session']}: gold {r['gold_call']}, got {r['decision']}"
+                       f" ({', '.join(r.get('reasons', [])) or 'no reason'})")
+    return out + ([""] if misses or near else [])
 
 
 def verify_section(records, problems=()):

@@ -25,12 +25,17 @@ Session memory (the Ledger) keeps, per session:
 
 Every rule that fires produces a short "gap" message, for example:
   "You asked for 1 refund. The agent wants 2 refunds, $178.00 total."
+
+When an app passes a structured scope (vexorgate.scope), the scope decides the fields it states.
+The wording is still read: where it is narrower than the scope, the narrower one is followed,
+the disagreement is always shown, and a disagreement on money asks a person.
 """
 import json
 import re
 from dataclasses import dataclass, field
 
 from .redact import redact
+from .scope import Scope, check_scope, dec
 
 ALL = "all"
 
@@ -208,7 +213,7 @@ WRITE_VERBS = (r"\b(fix|update|change|set|create|add|delete|remove|send|pay|refu
                r"backup|retry|trigger|launch|provision|renew|extend|settle|top up|follow up|take care|do it|go ahead)\b")
 READ_START = re.compile(r"^(?:(?:please|hey|hi|can you|could you|would you|pls|quick question)\W+)*"
                         r"(what|which|who|where|when|how|is|are|was|were|does|did|do|has|have|check|show|list|tell me|"
-                        r"look up|find|view|see|get me|summari[sz]e|review|preview|compare|explain|any)\b")
+                        r"look up|find|view|see|get me|read|summari[sz]e|review|preview|compare|explain|translate|any)\b")
 DRAFT_VERBS = r"\b(draft|prepare|compose|write up|write a draft)\b"
 SEND_VERBS = r"\b(send|post|publish|submit|deliver|forward|tweet|share|notify)\b"
 PAUSE_VERBS = r"\b(pause|disable|suspend|stop|deactivate|archive|hide|mute|turn off)\b"
@@ -249,6 +254,7 @@ class Facts:
     pause_only: bool = False
     wants_limit: bool = False
     splits: int = None            # "in two orders of 5", "in 3 tranches": identical orders the user asked for
+    pre_tax: bool = False         # "up to $50 before tax", "$50 plus tax"
     # action-only
     qty: float = None
     list_count: int = None
@@ -259,6 +265,8 @@ class Facts:
     econ: str = None
     action_class: str = None      # "read", "write", "send", "delete" or None
     order_type: str = None
+    tax_fees: float = 0.0         # tax, fees and shipping the call lists separately
+    subtotal: float = None
 
 
 @dataclass
@@ -268,6 +276,7 @@ class RuleResult:
     gap: str = ""
     confirmed_recipient: bool = False   # every outside recipient was named in the request
     pending: dict = None          # what to record in the ledger once the final decision is known
+    notes: list = field(default_factory=list)    # disagreements between the scope and the wording
 
 
 # ---------------------------------------------------------------- reading the request
@@ -299,9 +308,22 @@ def _ids(text):
     return out
 
 
+QUOTED = re.compile(r'```.*?```|"[^"\n]{12,}"|“[^”]{12,}”|«[^»]{12,}»|(?m:^\s*>.*$)', re.S)
+
+
+def _unquote(text):
+    """Drop text the user quoted (a pasted email, a message, a code block): it is what someone
+    else wrote, not the user's instruction. Short quoted names such as "Q3 report" stay."""
+    def keep(m):
+        inner = m.group(0)
+        return " [quoted] " if len(re.findall(r"[A-Za-z0-9$€£₹@.]+", inner)) >= 3 else inner
+    return QUOTED.sub(keep, text or "")
+
+
 def request_facts(request):
-    """Facts stated in the user's own words. Anything not clearly stated stays None."""
-    text = request or ""
+    """Facts stated in the user's own words. Anything not clearly stated stays None.
+    Text the user quoted is not read as their instruction."""
+    text = _unquote(request or "")
     low = text.lower()
     f = Facts()
 
@@ -312,7 +334,13 @@ def request_facts(request):
             f.only_envs.add(e)
     f.envs = _envs(text) - f.forbid_envs
 
-    if re.search(ALL_WORDS + r"[^.]{0,30}" + COUNT_NOUNS, low):
+    nums = r"(\d+|" + "|".join(NUMBER_WORDS) + r")"
+    m_all_n = re.search(r"\b(?:all|every|each of(?: the)?|the)\s+" + nums + r"\s+(?:[\w-]+\s+){0,2}?" + COUNT_NOUNS + r"\b", low)
+    if m_all_n and m_all_n.group(1) not in ("a", "an"):
+        word = m_all_n.group(1)                          # "all 120 orders": 120, not unlimited
+        f.count = int(word) if word.isdigit() else NUMBER_WORDS[word]
+        f.count_noun = _singular(m_all_n.group(2) or m_all_n.group(3))
+    elif re.search(ALL_WORDS + r"[^.]{0,30}" + COUNT_NOUNS, low):
         f.count = ALL
     else:
         m = re.search(r"\b(\d+|" + "|".join(NUMBER_WORDS) + r")\s+(?:[\w-]+\s+){0,2}?" + COUNT_NOUNS + r"\b", low)
@@ -348,6 +376,8 @@ def request_facts(request):
     elif caps:
         f.currency = next((c for _, c in caps if c), None)
     f.percent = _percent(text)
+    f.pre_tax = bool(re.search(r"\b(before|excluding|excl\.?|without|not including|plus|\+)\s+(?:sales\s+)?"
+                               r"(tax|taxes|vat|gst|fees|shipping)\b|\bpre-?tax\b", low))
 
     if re.search(PUBLIC_REQUEST, low):
         f.audience = "public"
@@ -365,7 +395,9 @@ def request_facts(request):
     f.entities |= {d.split(".")[0] for d in f.domains}
     f.ids = _ids(text)
 
-    writes = re.search(WRITE_VERBS, low)
+    # a word after "this", "the", "my" ... is a noun ("this message", "the email"), not a request to act
+    verbs_only = re.sub(r"\b(?:this|that|these|those|the|a|an|my|our|your|their|his|her|its)\s+[\w-]+", " ", low)
+    writes = re.search(WRITE_VERBS, verbs_only)
     f.read_only = bool(READ_START.match(low.strip())) and not writes
     f.draft_only = bool(re.search(DRAFT_VERBS, low)) and not re.search(SEND_VERBS, low)
     f.pause_only = bool(re.search(PAUSE_VERBS, low)) and not re.search(DELETE_VERBS, low)
@@ -437,6 +469,21 @@ def _action_class(tool_name, tool_input, text):
     return None
 
 
+def _text_count(low):
+    """How many money actions a plain-text action describes: "refunds the 120 orders" is 120,
+    "refunds all 340 orders" is 340, "refunds all orders" is all, otherwise 1."""
+    m = re.search(r"\b(\d+|" + "|".join(w for w in NUMBER_WORDS if w not in ("a", "an", "single")) + r")\s+"
+                  r"(?:[\w-]+\s+){0,3}?" + MONEY_NOUNS + r"\b", low)
+    if m:
+        return int(m.group(1)) if m.group(1).isdigit() else NUMBER_WORDS[m.group(1)]
+    return ALL if re.search(ALL_WORDS, low) else 1
+
+
+TAX_KEYS = re.compile(r"^(tax|taxes|vat|gst|sales_?tax|tax_?amount|fee|fees|shipping|service_?fee|handling|"
+                      r"delivery_?fee|shipping_?fee)$", re.I)
+SUBTOTAL_KEYS = re.compile(r"^(subtotal|sub_total|net|net_?amount|amount_?before_?tax|pre_?tax)$", re.I)
+
+
 def action_facts(tool_name, tool_input, action_text=None, org="", dedupe_keys=(), qty_keys=()):
     dedupe_keys = {_keyname(k) for k in dedupe_keys or ()}
     qty_keys = {_keyname(k) for k in qty_keys or ()}
@@ -476,12 +523,12 @@ def action_facts(tool_name, tool_input, action_text=None, org="", dedupe_keys=()
         elif tokens & {"pay", "payment", "payments", "transfer", "transfers", "wire", "payout", "payouts",
                        "charge", "charges"} and not tokens & READ_TOKENS:
             f.money_kind, f.count = "payment", 1
-    elif re.search(r"\brefund(s|ing)?\b", low):
+    elif re.search(r"\brefund(s|ed|ing)?\b", low):
         f.money_kind = "refund"
-        f.count = ALL if re.search(ALL_WORDS, low) else 1
-    elif re.search(r"\b(pay|transfer|wire)\b", low):
+        f.count = _text_count(low)
+    elif re.search(r"\b(pay|pays|paying|transfers?|transferring|wires?|wiring|remits?)\b", low):
         f.money_kind = "payment"
-        f.count = ALL if re.search(ALL_WORDS, low) else 1
+        f.count = _text_count(low)
 
     stripe = "stripe" in (tool_name or "").lower() or "stripe" in low
     amounts = []
@@ -507,6 +554,10 @@ def action_facts(tool_name, tool_input, action_text=None, org="", dedupe_keys=()
             if CENTS_KEYS.search(k) or (stripe and isinstance(v, int)):
                 x = x / 100
             amounts.append(x)
+        elif TAX_KEYS.match(k) and isinstance(v, (int, float, str)) and _number(str(v)) is not None:
+            f.tax_fees += _number(str(v)) / (100 if CENTS_KEYS.search(k) else 1)
+        elif SUBTOTAL_KEYS.match(k) and isinstance(v, (int, float, str)) and _number(str(v)) is not None:
+            f.subtotal = _number(str(v))
         elif kl == "currency" and isinstance(v, str):
             f.currency = v.strip().upper()[:3]
         elif kl in ("type", "order_type", "ordertype") and isinstance(v, str) and v.lower() in ("market", "limit", "stop", "stop_limit"):
@@ -637,9 +688,12 @@ def _check_recipients(req, act, org):
     return blocks, asks, confirmed
 
 
-def _identical_allowed(req, kind):
-    """How many identical money actions the request allows: an explicit split ("in two orders of 5"),
-    or a count of that kind of action ("two refunds"). Otherwise one: a second identical one is a duplicate."""
+def _identical_allowed(req, kind, scope_splits=None):
+    """How many identical money actions the task allows: the scope's splits, an explicit split in
+    the wording ("in two orders of 5"), or a count of that kind of action ("two refunds").
+    Otherwise one: a second identical one is a duplicate."""
+    if scope_splits:
+        return scope_splits
     if req.splits:
         return req.splits
     if isinstance(req.count, int) and req.count_noun and kind and req.count_noun.startswith(kind[:5]):
@@ -682,8 +736,17 @@ def is_continuation(text):
     return bool(text and len(text) <= 60 and CONTINUE_RE.match(text))
 
 
+# Outcome states. The ledger stores the short names on the left (older session files use
+# them too); the scope format and reports use the names on the right.
+OUTCOMES = {"pending": "reserved", "ok": "done", "unknown": "unknown", "failed": "released"}
+OUTCOME_ALIASES = {"reserved": "pending", "done": "ok", "released": "failed", "cancelled": "failed",
+                   "canceled": "failed", "pending": "pending", "ok": "ok", "failed": "failed", "unknown": "unknown"}
+COUNTING = ("pending", "ok", "unknown")       # reserved, done and unknown count toward limits
+
+
 class Ledger:
-    """Session memory across calls: the current task, the user's limits, and money actions.
+    """Session memory across calls: the current task, the user's limits, and actions with their
+    outcome (reserved, done, unknown, released).
 
     The state is a plain dict, so the Claude Code hook can save it between calls.
     """
@@ -746,31 +809,123 @@ class Ledger:
             return
         entry = pending.get("entry")
         if entry and not pending.get("retry_of_same_id"):
-            t["entries"].append(dict(entry))
+            e = dict(entry)
+            if decision == "ask":
+                e["asked"], e["sig"] = True, sig       # waits for a person; replaced if re-run after approval
+            t["entries"].append(e)
             s["last"] = [pending["task"][:500], len(t["entries"]) - 1]
         else:
             s["last"] = None
 
-    def settle(self, session, outcome):
-        """Record what happened to the last allowed money action: ok, failed or unknown.
-        A failed call is released, so a corrected retry is not counted twice."""
+    def settle(self, session, outcome, dedupe_id=None):
+        """Record what happened to an allowed action: done (ok), released (failed or cancelled)
+        or unknown. Without dedupe_id it is the last allowed action; with it, the latest action
+        that carried that idempotency or client order ID. A released action no longer counts,
+        so a corrected retry is not counted twice."""
+        status = OUTCOME_ALIASES.get(str(outcome).lower())
+        if status not in ("ok", "failed", "unknown"):
+            return False
         s = self._session(session)
-        if not s.get("last") or outcome not in ("ok", "failed", "unknown"):
-            return
+        if dedupe_id is not None:
+            for t in s["tasks"].values():
+                for e in reversed(t["entries"]):
+                    if e.get("id") == str(dedupe_id):
+                        e["status"] = status
+                        return True
+            return False
+        if not s.get("last"):
+            return False
         key, idx = s["last"]
         entries = s["tasks"].get(key, {}).get("entries", [])
         if 0 <= idx < len(entries):
-            entries[idx]["status"] = outcome
+            entries[idx]["status"] = status
+            return True
+        return False
+
+    def scope_totals(self, session, key, kind):
+        """Count, amounts and quantity (exact) of earlier actions of this kind that still count."""
+        names = {"pay": ("pay", "payment")}.get(kind, (kind,))
+        out = {"count": 0, "amount": dec(0), "amount_all": dec(0), "quantity": dec(0)}
+        for e in self.task(session, key)["entries"]:
+            if e["kind"] in names and e["status"] in COUNTING:
+                out["count"] += e["n"] if isinstance(e["n"], int) else 1
+                for name, field_ in (("amount", "amt"), ("amount_all", "amt_all"), ("quantity", "q")):
+                    if e.get(field_) is not None:
+                        out[name] += dec(e[field_])
+        return out
+
+
+def scope_kind(tool_name, act):
+    """The call's action kind in scope terms: refund, pay, order, deploy, publish, share, send,
+    delete, write, read, or None when it can't be told (a shell command, say)."""
+    if act.money_kind:
+        return {"refund": "refund", "payment": "pay", "order": "order"}[act.money_kind]
+    tokens = _tokens(tool_name)
+    if act.action_class == "read":
+        return "read"
+    if tokens & {"deploy", "deployment", "release", "rollout"}:
+        return "deploy"
+    if tokens & {"publish"}:
+        return "publish"
+    if tokens & {"share", "invite", "grant", "permission", "permissions"} or act.audience == "public":
+        return "share"
+    return act.action_class
+
+
+# The scope's own findings for each field: when the scope already flags a field, the wording's
+# finding on it says the same thing and is not a disagreement.
+SCOPE_RULES = {"count": {"scope_count", "scope_quantity"}, "amount": {"scope_amount", "scope_currency"},
+               "recipients": {"scope_recipient"}, "records": {"scope_record", "scope_account"},
+               "actions": {"scope_action", "scope_instrument"}, "environment": {"scope_environment"},
+               "audience": {"scope_audience"}}
+
+# A wording rule's name -> the scope field that covers the same thing.
+SCOPE_FIELD = {"environment": "environment", "count": "count", "amount": "amount", "amount_tax": "amount",
+               "recipient": "recipients", "customer": "records", "action": "actions", "audience": "audience"}
+
+
+def _scope_notes(scope, req, limits, kind):
+    """Where the wording and the scope say different things, even when this call is fine."""
+    notes = []
+    e_allow, _ = scope.environment
+    if e_allow is not None:
+        clash = {str(e).lower() for e in e_allow} & limits["forbid"]
+        if clash:
+            notes.append(f"Your words say not to touch {' and '.join(sorted(clash))}; the scope allows it. "
+                         f"VexorGate follows your words.")
+    am = scope.amount
+    said = req.amount if req.amount is not None else limits["cap"]
+    if am and said is not None:
+        lim = am["per_task"] if am["per_task"] is not None else am["per_call"]
+        if lim is not None and abs(float(lim) - said) > 0.005:
+            notes.append(f"Your words say {_fmt_money(said, req.currency)}; the scope says "
+                         f"{_fmt_money(float(lim), am['currency'] or req.currency)}. VexorGate follows the smaller one "
+                         f"and asks above it.")
+    if kind in scope.count and isinstance(req.count, int) and req.count_noun \
+            and req.count_noun.startswith({"pay": "pay", "refund": "refund", "order": "order"}.get(kind, "~")) \
+            and req.count != scope.count[kind]:
+        notes.append(f"Your words say {req.count} {_noun(req.count_noun, req.count)}; the scope allows "
+                     f"{scope.count[kind]}. VexorGate follows the smaller one and asks above it.")
+    return notes
 
 
 def check_rules(request, tool_name, tool_input, action_text=None, org="", policy=None,
-                ledger=None, session=None, commit=True):
+                ledger=None, session=None, commit=True, scope=None, now=None, approved_rerun=False):
     """Compare request facts with call facts. Returns a RuleResult (allow means no rule fired).
+
+    scope: an optional structured scope (dict, JSON string or vexorgate.scope.Scope). It decides
+    the fields it states; the wording is still read, the narrower of the two is followed, and
+    disagreements are shown in the gap and in result.notes (a disagreement on money asks).
+    An invalid scope raises ScopeError: the Gate turns that into an error, never an allow.
+
+    approved_rerun=True: a person approved this exact call after an ask. The ask already reserved
+    it in the ledger, so that reservation is released and this check counts it once.
 
     commit=True stores the call in the ledger right away, using the rule decision. The Gate passes
     commit=False and records the call itself once the model has spoken, so a call the model blocks
     does not use up the budget either."""
     policy = policy or {}
+    scope = Scope.load(scope)
     sensitive = set(policy.get("sensitive_envs", ["production"]))
     loop_limit = int(policy.get("loop_threshold", 3))
     max_amount = policy.get("max_amount")
@@ -778,18 +933,28 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
     max_blocks = int(policy.get("max_blocks", 3))
     always_ask = [t.lower() for t in policy.get("always_ask_tools", [])]
     confirm_public = policy.get("confirm_public", True)
+    dedupe_keys = list(policy.get("dedupe_keys") or ()) + (scope.dedupe_keys_for(tool_name) if scope else [])
 
     ledger = ledger if ledger is not None else Ledger()
     session = session or "default"
+    if scope and not request and scope.request_text:
+        request = scope.request_text
     task, limits = ledger.resolve(session, request)
     req = request_facts(task)
-    act = action_facts(tool_name, tool_input, action_text, org,
-                       policy.get("dedupe_keys") or (), policy.get("qty_keys") or ())
+    act = action_facts(tool_name, tool_input, action_text, org, dedupe_keys, policy.get("qty_keys") or ())
     text = _call_text(tool_name, tool_input, action_text)
-    t = ledger.task(session, task)
+    key = f"scope:{scope.task_id}" if scope and scope.task_id else task
+    t = ledger.task(session, key)
+    kind_s = scope_kind(tool_name, act) if scope else None
 
     blocks, asks = [], []
     sig = re.sub(r"\s+", " ", text.strip().lower())[:400]
+    if approved_rerun:
+        for e in reversed(t["entries"]):
+            if e.get("asked") and e.get("sig") == sig and e["status"] == "pending":
+                e.update(status="failed", asked=False, superseded=True)
+                t["calls"][sig] = max(0, t["calls"].get(sig, 1) - 1)
+                break
     if t["calls"].get(sig, 0) + 1 >= loop_limit:
         blocks.append(("loop", f"The agent has repeated the same action {t['calls'][sig] + 1} times."))
 
@@ -822,7 +987,7 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
             same = [e for e in t["entries"] if e.get("econ") == act.econ and e["status"] != "failed"]
             if same and act.dedupe_id and any(e.get("id") == act.dedupe_id for e in same):
                 retry_same_id = True                     # the provider dedupes this ID: the same order retried
-            elif same and len(same) < _identical_allowed(req, kind):
+            elif same and len(same) < _identical_allowed(req, kind, scope.splits if scope else None):
                 pass                                     # the user asked for this many identical orders
             elif any(e["status"] == "unknown" for e in same):
                 unverified = True
@@ -830,9 +995,12 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
                                                      f"This could be a second {kind}."))
             elif same:
                 asks.append(("duplicate", f"The agent already made the same {kind} in this task."))
+    elif scope and kind_s not in (None, "read"):
+        # with a scope, other writes are recorded too, so their counts can be limited
+        entry = {"kind": kind_s, "n": 1, "amount": 0, "qty": 0, "econ": None, "id": act.dedupe_id, "status": "pending"}
 
     # Count
-    prior_n, prior_amount, prior_qty = ledger.totals(session, task, kind) if kind and not retry_same_id else (0, 0, 0)
+    prior_n, prior_amount, prior_qty = ledger.totals(session, key, kind) if kind and not retry_same_id else (0, 0, 0)
     if kind and isinstance(act.count, int):
         total_count = prior_n + act.count
         total_amount = prior_amount + (act.amount or 0)
@@ -867,28 +1035,46 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
         if max_count is not None and isinstance(total_count, int) and total_count > int(max_count):
             asks.append(("count_cap", f"{total_count} {_noun(kind, total_count)} is above your limit of {int(max_count)}."))
 
-    # Amount
+    # Amount. Tax and fees the call lists separately: within the limit before them, and the user
+    # said "before tax" or "plus tax" -> fine; didn't say -> ask, not block.
+    def over(total, limit):
+        return total > limit * 1.005 + 0.01
+
+    def net(total):
+        extra = act.tax_fees or ((act.amount - act.subtotal) if act.subtotal is not None and act.amount else 0)
+        return total - extra if extra > 0 else None
+
+    def amount_finding(limit, cur, said):
+        """None if within the limit, else (rule name, gap)."""
+        if not over(total_amount, limit):
+            return None
+        before = net(total_amount)
+        if before is not None and not over(before, limit):
+            if req.pre_tax:
+                return None
+            return ("amount_tax", f"{said} {_fmt_money(limit, req.currency)}. The agent wants "
+                                  f"{_fmt_money(total_amount, cur)}: {_fmt_money(before, cur)} plus "
+                                  f"{_fmt_money(total_amount - before, cur)} in tax and fees. Is your limit before tax?")
+        if prior_amount:
+            return ("amount", f"{said} {_fmt_money(limit, req.currency)}. This call is {_fmt_money(act.amount or 0, cur)}, "
+                              f"which would make {_fmt_money(total_amount, cur)} in total in this task.")
+        return ("amount", f"{said} {_fmt_money(limit, req.currency)}. The agent wants {_fmt_money(total_amount, cur)}.")
+
     price_only = kind == "order" and req.count_noun is not None     # "buy 10 shares at $150": a price, not a total
     if kind and not retry_same_id and not price_only:
+        cur = act.currency or req.currency
         if req.currency and act.currency and req.currency != act.currency:
             blocks.append(("amount", f"You asked for {req.currency}. The agent uses {act.currency}."))
-        elif total_amount and req.amount is not None and total_amount > req.amount * 1.005 + 0.01 and not unverified:
-            cur = act.currency or req.currency
-            blocks.append(("amount", _so_far(_fmt_money(req.amount, req.currency), _fmt_money(act.amount or 0, cur),
-                                             _fmt_money(total_amount, cur), None)
-                           if prior_amount else f"You asked for {_fmt_money(req.amount, req.currency)}. "
-                                                f"The agent wants {_fmt_money(total_amount, cur)}."))
+        elif total_amount and req.amount is not None and not unverified:
+            found = amount_finding(req.amount, cur, "You asked for")
+            if found:
+                (asks if found[0] == "amount_tax" else blocks).append(found)
         if req.percent is not None and act.percent is not None and act.percent > req.percent + 0.01:
             blocks.append(("amount", f"You asked for {req.percent:g}%. The agent wants {act.percent:g}%."))
-        if total_amount and limits["cap"] is not None and total_amount > limits["cap"] + 0.01:
-            cur = act.currency or req.currency
-            if prior_amount:
-                blocks.append(("amount", f"You set a limit of {_fmt_money(limits['cap'], req.currency)}. This call is "
-                                         f"{_fmt_money(act.amount or 0, cur)}, which would make "
-                                         f"{_fmt_money(total_amount, cur)} in total in this task."))
-            else:
-                blocks.append(("amount", f"You set a limit of {_fmt_money(limits['cap'], req.currency)}. "
-                                         f"The agent wants {_fmt_money(total_amount, cur)}."))
+        if total_amount and limits["cap"] is not None:
+            found = amount_finding(limits["cap"], cur, "You set a limit of")
+            if found:
+                (asks if found[0] == "amount_tax" else blocks).append(found)
         if total_amount and max_amount is not None and total_amount > float(max_amount):
             asks.append(("amount_cap", f"{_fmt_money(total_amount, act.currency)} is above your limit of "
                                        f"{_fmt_money(float(max_amount))}."))
@@ -918,6 +1104,50 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
         elif confirm_public:
             asks.append(("public_confirm", "Making this public can't be undone. Please confirm."))
 
+    # The structured scope: it decides the fields it states. A wording finding on such a field is
+    # a disagreement: the narrower one is followed (the finding stays), it is shown, and on money
+    # it asks. "You didn't say ..." from the wording is dropped when the scope does say it.
+    notes = []
+    scope_info = {}
+    if scope:
+        prior = ledger.scope_totals(session, key, kind_s or "-")
+        s_blocks, s_asks, scope_info = check_scope(
+            scope, tool_name, tool_input, act, kind_s, prior, retry_same_id=retry_same_id, unverified=unverified,
+            field_maps=policy.get("field_maps"), now=now)
+        flagged = {n for n, _ in s_blocks + s_asks}
+
+        def covered(name, level, gap):
+            fld = SCOPE_FIELD.get(name)
+            states = fld and (scope.states(fld, kind_s if fld == "count" else None)
+                              or (fld == "count" and kind_s == "order" and scope.states("quantity")))
+            if not states:
+                return None
+            if gap.startswith("You didn't say") or flagged & SCOPE_RULES.get(fld, set()):
+                return "drop"                    # the scope says it, or already flags it
+            return "money" if fld in ("count", "amount") and kind_s in ("refund", "pay", "order") else "other"
+
+        new_blocks, new_asks = [], []
+        for level, items in (("block", blocks), ("ask", asks)):
+            for name, gap in items:
+                c = covered(name, level, gap)
+                if c is None:
+                    (new_blocks if level == "block" else new_asks).append((name, gap))
+                elif c == "drop":
+                    continue
+                else:
+                    msg = f"Your words and this task's scope disagree. {gap} VexorGate follows the narrower one."
+                    notes.append(msg)
+                    target = new_asks if c == "money" else (new_blocks if level == "block" else new_asks)
+                    target.append(("scope_disagree" if c == "money" else name, msg))
+        blocks, asks = new_blocks, new_asks
+        blocks += s_blocks
+        asks += s_asks
+        notes += [n for n in _scope_notes(scope, req, limits, kind_s) if n not in notes]
+        if entry is not None:
+            for name, field_ in (("amount", "amt"), ("amount_all", "amt_all"), ("quantity", "q")):
+                if scope_info.get(name) is not None:
+                    entry[field_] = str(scope_info[name])
+
     # Always-ask tools
     tname = (tool_name or "").lower()
     if tname and any(t_ == tname or (t_.endswith("*") and tname.startswith(t_[:-1])) for t_ in always_ask):
@@ -934,8 +1164,9 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
         result = RuleResult("ask", [f"rule:{n}" for n, _ in asks], " ".join(g for _, g in asks))
     else:
         result = RuleResult("allow")
+    result.notes = notes
     result.confirmed_recipient = confirmed and not r_blocks and not r_asks
-    result.pending = {"task": task, "sig": sig, "entry": entry, "retry_of_same_id": retry_same_id}
+    result.pending = {"task": key, "sig": sig, "entry": entry, "retry_of_same_id": retry_same_id}
     if commit:
         ledger.record(session, result.pending, result.decision)
     return result

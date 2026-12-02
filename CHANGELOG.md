@@ -2,6 +2,64 @@
 
 Each change notes what prompted it, so results can be read next to the reason for the change.
 
+## v0.6.0
+
+**Structured scope, phase 1.** An app can now pass the task's scope with each check, and VexorGate compares the call with it field by field, in plain code. Without a scope, it reads the wording as before. The format and what each field does are in [docs/scope.md](docs/scope.md).
+
+- **The scope format** (0.2), with three states per field: stated (`allow`), not stated (absent), forbidden (`forbid`). Numbers are decimal strings and every comparison is exact: `0.10000001` BTC is over `0.1`. A float in a scope makes it invalid, and an invalid scope is an error, never an allow.
+- **Limits:**
+  - count per kind (writes only; reads never count)
+  - amount per call and per task, with currency, `includes` (everything, before tax, before fees and tax), `tolerance_pct`, an absolute `max_total`, and other currencies forbidden, allowed, or converted at rates the app provides
+  - quantity, and splits
+- **Targets:**
+  - recipients, with `*@domain`
+  - records by kind
+  - accounts
+  - instruments: exact symbol, venue, side, order type
+  - environment and audience
+
+  Look-alikes (MET for META, 1128 for 1182) are named in the gap.
+- **Dedupe key** from the scope, as one field name or a map per tool, and a **field map per tool** for APIs that name things differently (`is_buy` → side, `sz` → quantity, a fixed venue). Hyperliquid is built in.
+- **Strict per kind.** On by default for money, send, delete, deploy and share when a scope is passed: a sensitive action whose field is not stated is blocked, with a gap that names what is missing.
+- **Scope vs wording.** The scope decides the fields it states. Where the wording is narrower, the narrower one is followed, and a money disagreement asks. Every disagreement is shown in `notes`, even when the call is fine.
+- **Outcome states:**
+  - `reserved`, `done`, `unknown`, `released`
+  - `settle()` takes the new names and can settle by dedupe ID (`settle(session, "released", dedupe_id="c-77")`)
+  - unknown counts toward limits, but a new identical order after an unknown outcome asks instead of blocking
+- **Approvals:**
+  - `gate.approve()` and `gate.withdraw()`
+  - bound to the exact call, the task, the scope revision and the scope fingerprint
+  - single use, expire after 10 minutes by default, and never turn a block into an allow
+  - the approved re-run is counted once, not twice
+- **Canonical form and fingerprints:** `canonical()` (sorted keys, no whitespace, UTF-8, following RFC 8785 for keys and strings), `fingerprint()`, and `text_sha256()` over the exact bytes received. `request.text_sha256` is checked when given.
+- **Trace audit:** a `"scope"` field per record, the scope proposal's case format (messages, then one call with `"expected"`), and an exact-match line in the Per call section.
+- **Command line:** `vexorgate check --scope scope.json`.
+
+**Four wording bugs fixed.** Each one has a frozen case in `benchmarks/regressions/v06_known_bugs.jsonl` (11 cases in safe and risky twins: 7 got the wrong decision on v0.5.2, all 11 are right now):
+- "Refund all 120 orders" was read as no limit, so 340 refunds passed. Now "all 120" means 120. Plain-text actions are counted too ("refunds all 340 orders" is 340).
+- "Pays", "paying", "transfers" and "wires" in plain-text actions were not read as payments.
+- Text the user quoted (a pasted email or message) was read as the user's instruction. Now it is not, and "read this message" or "summarize this email" is read as a question ("message" and "email" there are nouns, not verbs).
+- A $53.70 order against "up to $50" was blocked when the difference was tax. Now, when the call lists tax or fees separately: if the user said "before tax" or "plus tax", it is allowed; if not, it asks instead of blocking.
+
+**Results, rules only.** No change on the existing benchmarks (`dev_fresh` 21/28, `agent_gating_v2` 32/50, `multistep_v05` 33/35 calls, no false alarms). Context pairs v1: 5/14 risky stopped (was 3/14), still 0/14 false alarms; cp-02b and cp-07b are now stopped. The Claude Code hook is unchanged: it has no scope, so it reads your wording.
+
+**Not in v0.6 (phase 2, v0.7):**
+- provenance
+- amendments that must point to the user's message
+- resolving an unknown outcome from a linked status check after a settle window
+- order rules
+- checks on sensitive reads
+- running the model only for sensitive actions
+
+These fields are accepted and fingerprinted, but not enforced yet.
+
+Prompted by the scope proposal (drafts 1 and 2) and the comments on it. The trading tester's review asked for:
+- the dedupe key map per tool
+- fees and tax handled apart from the limit, or an absolute cap
+- rates provided by the app
+- exact bytes for the request fingerprint
+- approvals of 5 to 10 minutes that are void on any revision
+
 ## v0.5.3
 
 **The default model is now `liquid/d1.2`.** OpenRouter retired `liquid/d1.1-20261027` on November 24, so with the old default every model check failed with "HTTP 404: No endpoints found", and the gate answered error (ask in the Claude Code hook) on every call that reached the model.
@@ -11,6 +69,7 @@ Each change notes what prompted it, so results can be read next to the reason fo
 - No change to the rules or decisions. Earlier benchmark results stand; the results marked d1.1 were measured on d1.1.
 
 If your `~/.vexorgate/config.json` or the `VEXORGATE_MODEL` environment variable still names `liquid/d1.1-20261027`, change it to `liquid/d1.2`: those settings override the default.
+
 
 ## v0.5.2
 

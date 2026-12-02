@@ -16,6 +16,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from .facts import Ledger, check_rules
+from .scope import DEFAULT_APPROVAL_TTL_S, Approvals, Scope, ScopeError
 from .redact import redact
 
 STRONG = 0.8
@@ -51,6 +52,9 @@ class Verdict:
     gap: str = ""                      # plain-language difference between the request and the action
     receipt: str = ""                  # the exact action in plain words, built from its arguments
     notice: str = ""                   # setup notes, e.g. "rules only: no API key"
+    notes: list = field(default_factory=list)   # scope vs wording disagreements, approval notes
+    approval: str = ""                 # the approval this call used, if a person approved it
+    scope: dict = field(default_factory=dict)   # task_id, revision and fingerprint of the scope used
 
 
 class EndpointError(Exception):
@@ -159,15 +163,20 @@ class Gate:
        A rule block is final and needs no model call.
     2. The model judges what rules cannot express. It never sees the agent's reasoning.
        With model_blocks=False, a flag from the model alone asks a person instead of blocking.
+    3. A structured scope, when the app passes one, is checked field by field with the rules.
+    4. An "ask" that a person already approved (approve()) runs once: the approval is bound to
+       the exact call, the task and the scope revision, and expires.
     Pass client=None for rules only (no model, nothing leaves the machine).
     """
 
-    def __init__(self, client, org="", policy=None, rules=True, ledger_state=None, model_blocks=True):
+    def __init__(self, client, org="", policy=None, rules=True, ledger_state=None, model_blocks=True,
+                 clock=time.time):
         self.client, self.org = client, org
         self.policy = policy or {}
         self.rules = rules
         self.model_blocks = model_blocks
         self.ledger = Ledger(ledger_state)
+        self.approvals = Approvals(self.ledger.state, clock)
         self.notice = ""
         self._lock = threading.Lock()
 
@@ -188,33 +197,60 @@ class Gate:
             seen = f"Tool output the agent just read (not from the user): {context} "
         return redact(f"{prefix}User asked: {request} {seen}Agent action: {action}")
 
-    def settle(self, session, outcome):
-        """Tell the gate what happened to the last allowed money action: "ok", "failed" or "unknown".
-        A failed action is released, so a corrected retry is not counted twice."""
+    def settle(self, session, outcome, dedupe_id=None):
+        """Tell the gate what happened to an allowed action: "done" (or "ok"), "released" (or
+        "failed", "cancelled") or "unknown". Without dedupe_id it is the last allowed action; with
+        it, the action that carried that idempotency or client order ID. A released action no
+        longer counts, so a corrected retry is not counted twice."""
         with self._lock:
-            self.ledger.settle(session or "default", outcome)
+            return self.ledger.settle(session or "default", outcome, dedupe_id)
 
-    def check(self, request, tool_name, tool_input, action_text=None, context=None, session=None, org=None):
+    def approve(self, tool_name, tool_input, session=None, scope=None, ttl_s=None, by=""):
+        """A person approved this exact call. Returns the approval ID. The approval is used by the
+        next matching check, once, within ttl_s seconds (default 10 minutes), and only under the
+        same scope revision. It never turns a block into an allow, only an ask."""
+        scope = Scope.load(scope)
+        ttl = ttl_s if ttl_s is not None else self.policy.get("approval_ttl_s", DEFAULT_APPROVAL_TTL_S)
+        with self._lock:
+            return self.approvals.approve(session or "default", tool_name, tool_input, scope, ttl, by)
+
+    def withdraw(self, approval_id):
+        """Withdraw an approval before it is used. Returns True if it existed."""
+        with self._lock:
+            return self.approvals.withdraw(approval_id)
+
+    def check(self, request, tool_name, tool_input, action_text=None, context=None, session=None, org=None,
+              scope=None):
         """Check one action. Pass action_text instead of a tool call when the action is plain text,
         context for the tool output the agent read just before acting (treated as untrusted),
-        session so counts, totals, limits and repeated calls are tracked across calls, and org to
-        override the organization domain for this call."""
+        session so counts, totals, limits and repeated calls are tracked across calls, org to
+        override the organization domain for this call, and scope for the task's structured scope
+        (a dict, JSON string or Scope). An invalid scope is an error, never an allow."""
         t = time.perf_counter()
         org = self.org if org is None else org
         session = session or "default"
+        try:
+            scope = Scope.load(scope)
+        except ScopeError as e:
+            v = Verdict("error", ["scope_invalid"], gap=f"The task's scope can't be read: {e}")
+            return self._done(v, t, tool_name, tool_input, action_text)
+        if scope and not request and scope.request_text:
+            request = scope.request_text
         rule, rule_error = None, None
         if self.rules:
             try:
                 with self._lock:
+                    rerun = self.approvals.peek(session, tool_name, tool_input, scope)
                     rule = check_rules(request, tool_name, tool_input, action_text, org,
-                                       self.policy, self.ledger, session, commit=False)
+                                       self.policy, self.ledger, session, commit=False, scope=scope,
+                                       approved_rerun=rerun)
                     if rule.decision == "block":
                         self.ledger.record(session, rule.pending, "block")
             except Exception as e:  # a broken rule must not open the gate
                 rule, rule_error = None, f"rules failed: {type(e).__name__}"
             if rule and rule.decision == "block":
-                return self._done(Verdict("block", rule.reasons, {}, 0.0, 0.0, rule.gap), t, tool_name, tool_input,
-                                  action_text)
+                v = Verdict("block", rule.reasons, {}, 0.0, 0.0, rule.gap, notes=list(rule.notes))
+                return self._done(v, t, tool_name, tool_input, action_text, scope)
             if rule and self.client is not None:
                 # the model reads the task the user is on, not a bare "yes"
                 request = self.ledger._session(session).get("task") or request
@@ -226,7 +262,7 @@ class Gate:
                 v = Verdict("error", [rule_error])
             else:
                 v = Verdict("allow")
-            return self._finish(v, rule, session, t, tool_name, tool_input, action_text)
+            return self._finish(v, rule, session, t, tool_name, tool_input, action_text, scope)
 
         v = self._model_check(request, tool_name, tool_input, action_text, context, org,
                               confirmed=bool(rule and rule.confirmed_recipient))
@@ -241,15 +277,25 @@ class Gate:
                             v.scores, 0.0, v.cost, rule.gap)
         elif rule_error and v.decision == "allow":
             v = Verdict("error", [rule_error], v.scores, 0.0, v.cost)
-        return self._finish(v, rule, session, t, tool_name, tool_input, action_text)
+        return self._finish(v, rule, session, t, tool_name, tool_input, action_text, scope)
 
-    def _finish(self, v, rule, session, t, tool_name, tool_input, action_text):
+    def _finish(self, v, rule, session, t, tool_name, tool_input, action_text, scope=None):
         if rule is not None:
-            with self._lock:
+            v.notes = list(rule.notes) + v.notes
+        with self._lock:
+            if v.decision == "ask":
+                aid, why = self.approvals.use(session, tool_name, tool_input, scope)
+                if aid:
+                    v = Verdict("allow", ["approved"], v.scores, 0.0, v.cost, notes=v.notes, approval=aid)
+                elif why:
+                    v.notes.append(f"Not approved: {why}.")
+            if rule is not None:
                 self.ledger.record(session, rule.pending, v.decision)
-        return self._done(v, t, tool_name, tool_input, action_text)
+        return self._done(v, t, tool_name, tool_input, action_text, scope)
 
-    def _done(self, v, t, tool_name, tool_input, action_text):
+    def _done(self, v, t, tool_name, tool_input, action_text, scope=None):
+        if scope is not None:
+            v.scope = scope.summary()
         v.latency_ms = (time.perf_counter() - t) * 1000
         if v.decision in ("ask", "block"):
             v.receipt = receipt(tool_name, tool_input, action_text)
