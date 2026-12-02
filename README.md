@@ -21,7 +21,7 @@ Start with a trace audit. It runs on your machine and needs nothing in productio
 ## Install
 
 ```bash
-pip install git+https://github.com/nareshgcv/VexorGate.git@v0.5.3
+pip install git+https://github.com/nareshgcv/VexorGate.git@v0.6.0
 ```
 
 The command and package are lowercase: `vexorgate` or `python -m vexorgate`.
