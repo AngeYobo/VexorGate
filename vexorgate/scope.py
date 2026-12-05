@@ -40,13 +40,51 @@ class ScopeError(ValueError):
 
 # ---------------------------------------------------------------- canonical form and fingerprints
 
-def canonical(obj):
-    """Canonical JSON: sorted keys, no whitespace, UTF-8, no NaN or infinity.
+def _utf16_key(k):
+    return str(k).encode("utf-16-be")
 
-    Follows RFC 8785 (JCS) for structure, strings and key order for keys in the Basic
-    Multilingual Plane. Scopes contain no floats, so number formatting never comes into play
-    for them; tool arguments that do carry floats use Python's shortest round-trip form."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+def _jcs(obj, floats):
+    if obj is None:
+        return "null"
+    if obj is True:
+        return "true"
+    if obj is False:
+        return "false"
+    if isinstance(obj, int):
+        if floats is False and abs(obj) > 2 ** 53:
+            raise ValueError("integers above 2^53 can't be represented exactly in RFC 8785; use a string")
+        return str(obj)
+    if isinstance(obj, float):
+        if floats is False:
+            raise ValueError("floats are not allowed here; use a decimal string")
+        return json.dumps(obj, allow_nan=False)
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=False)
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(_jcs(x, floats) for x in obj) + "]"
+    if isinstance(obj, dict):
+        keys = sorted((str(k) for k in obj), key=_utf16_key)
+        if len(keys) != len(obj):
+            raise ValueError("duplicate keys after converting to strings")
+        items = {str(k): v for k, v in obj.items()}
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _jcs(items[k], floats) for k in keys) + "}"
+    raise ValueError(f"can't canonicalize a {type(obj).__name__}")
+
+
+def canonical(obj):
+    """Canonical JSON following RFC 8785 (JCS): keys sorted by UTF-16 code units, no whitespace,
+    UTF-8, JCS string escaping, no NaN or infinity.
+
+    Scopes and decision records contain no floats, so for them this is exactly JCS. Tool
+    arguments that carry floats (call fingerprints only) use Python's shortest round-trip form
+    for those numbers, which can differ from JCS for very large or very small values."""
+    return _jcs(obj, floats=True)
+
+
+def canonical_strict(obj):
+    """Exactly RFC 8785 for data with integers and strings only: floats are refused."""
+    return _jcs(obj, floats=False)
 
 
 def fingerprint(obj):
@@ -171,7 +209,6 @@ class Scope:
             raise ScopeError("a scope must be a JSON object")
         _no_floats(data)
         self.data = data
-        self.fp = fingerprint(data)
         v = data.get("scope_version")
         if v is not None and not str(v).startswith("0."):
             raise ScopeError(f"unsupported scope_version {v}")
@@ -180,6 +217,9 @@ class Scope:
         if not isinstance(rev, int) or isinstance(rev, bool) or rev < 1:
             raise ScopeError("revision must be a whole number, 1 or more")
         self.revision = rev
+        # The fingerprint always covers the task and the revision, even when the app leaves them
+        # out, so a new revision never has the same fingerprint as the one before.
+        self.fp = fingerprint(dict(data, task_id=self.task_id, revision=self.revision))
         self.source = data.get("source") or "app"
 
         req = data.get("request")
@@ -553,6 +593,53 @@ GROUP = {"refund": "money", "pay": "money", "order": "money", "send": "send", "d
          "deploy": "deploy", "share": "share", "publish": "share"}
 
 
+def strict_missing(scope, kind):
+    """What the scope would have to state before a sensitive action of this kind is fully
+    pinned down (the same list strict mode checks). Empty when nothing is missing."""
+    group = GROUP.get(kind)
+    missing = []
+    if group == "money":
+        if kind not in scope.count:
+            missing.append(f"how many {kind}s")
+        if kind == "order":
+            if scope.quantity is None and scope.amount is None:
+                missing.append("how much")
+            if not scope.states("instruments"):
+                missing.append("which instruments")
+        elif scope.amount is None:
+            missing.append("how much money")
+    elif group == "send" and not scope.states("recipients"):
+        missing.append("who may receive it")
+    elif group == "delete" and not scope.records and not scope.states("environment"):
+        missing.append("which records or environment")
+    elif group == "deploy" and not scope.states("environment"):
+        missing.append("which environment")
+    elif group == "share" and scope.audience is None and not scope.states("recipients"):
+        missing.append("who it may be shared with")
+    return missing
+
+
+def scope_covers(scope, kind, tool_name, tool_input, field_maps=None):
+    """True when the scope states every field a sensitive action of this kind needs, and the call
+    shows the values those fields limit (an amount or quantity for money, a recipient for a send).
+    A call that passed the scope checks and is covered has been fully checked in plain code."""
+    if GROUP.get(kind) is None or strict_missing(scope, kind):
+        return False
+    if GROUP[kind] == "money":
+        fmap = dict(_match_tool_map(field_maps or {}, tool_name) or {})
+        fmap.update(_match_tool_map(scope.field_map, tool_name) or {})
+        v = call_values(tool_name, tool_input, fmap, scope.dedupe_keys_for(tool_name))
+        if kind == "order":
+            if v.get("quantity") is None and v.get("amount") is None:
+                return False
+            if any(v.get(f) is None for i in (scope.instruments[0] or []) for f in ("symbol", "venue", "side", "type")
+                   if i.get(f) is not None):
+                return False
+        elif v.get("amount") is None:
+            return False
+    return True
+
+
 def check_scope(scope, tool_name, tool_input, act, kind, prior, retry_same_id=False, unverified=False,
                 field_maps=None, now=None):
     """Compare one call with the scope, field by field. Returns (blocks, asks, info):
@@ -590,25 +677,7 @@ def check_scope(scope, tool_name, tool_input, act, kind, prior, retry_same_id=Fa
 
     # Strict: a sensitive action whose field is not stated is blocked, not guessed.
     if strict:
-        missing = []
-        if group == "money":
-            if kind not in scope.count:
-                missing.append(f"how many {kind}s")
-            if kind == "order":
-                if scope.quantity is None and scope.amount is None:
-                    missing.append("how much")
-                if not scope.states("instruments"):
-                    missing.append("which instruments")
-            elif scope.amount is None:
-                missing.append("how much money")
-        elif group == "send" and not scope.states("recipients"):
-            missing.append("who may receive it")
-        elif group == "delete" and not scope.records and not scope.states("environment"):
-            missing.append("which records or environment")
-        elif group == "deploy" and not scope.states("environment"):
-            missing.append("which environment")
-        elif group == "share" and scope.audience is None and not scope.states("recipients"):
-            missing.append("who it may be shared with")
+        missing = strict_missing(scope, kind)
         if missing:
             blocks.append(("scope_strict", f"This task's scope doesn't say {' or '.join(missing)}, and it is strict "
                                            f"on {group}. The agent wants to {kind}."))

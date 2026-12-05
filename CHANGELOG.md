@@ -2,6 +2,36 @@
 
 Each change notes what prompted it, so results can be read next to the reason for the change.
 
+## v0.6.1
+
+**Security fix (low severity), reported privately by AngeYobo.** In v0.5.1 to v0.6.0, when a task allowed several identical orders (`limits.splits` above 1, or "in two orders of 5" in the request), an identical order with a **new** dedupe ID was allowed without asking while the first order's outcome was unknown (a timeout, a lost response). The check for "the user asked for this many identical orders" ran before the check for "an earlier one has no confirmed result", so a possible retry of an order that had already run passed as the next tranche. The count and quantity limits still held, so nothing could exceed what the task allowed; what was lost was the question to a person. Now an identical order with an unknown outcome always asks first; a retry with the same dedupe ID is still the same order and is allowed. The new order matches the formal model in `docs/formal/`. Cases written before the fix: `benchmarks/regressions/v061_cases.jsonl` (3 of 8 were wrong on v0.6.0, all 8 are right now).
+
+**Decision records.** Every check now returns a record (`v.record`, and in `vexorgate check` output): decision, reasons, gap, notes, the scope's task, revision and fingerprint, a call fingerprint, the dedupe ID, any approval with its expiry, the time, and a `record_hash`. Integers and strings only, canonicalized with RFC 8785, with a published schema ([docs/schemas/decision-record-0.1.json](docs/schemas/decision-record-0.1.json)) and `validate_record()` to check one. For audit logs, and for authorization layers that bind the scope fingerprint and enforce the decision before execution. The trace audit writes `record_hash` per call.
+
+**Canonical form and fingerprints.**
+- `canonical()` now sorts keys by UTF-16 code units, as RFC 8785 requires. This only changes anything for keys with characters outside the Basic Multilingual Plane, such as emoji. `canonical_strict()` refuses floats and integers above 2^53.
+- The scope fingerprint now always covers `task_id` and `revision`, even when the app leaves them out (`revision` defaults to 1), so a new revision never keeps the old fingerprint. Scope fingerprints therefore differ from v0.6.0, and approvals given under v0.6.0 don't carry over.
+- **Stability promise:** from this version, within one `scope_version` or `record_version`, the canonical form, fingerprints, hashes and fields don't change. Any change gets a new version, and across 0.x versions fields are only added. See [docs/scope.md](docs/scope.md).
+
+**The model, when a scope is passed:**
+- Ordinary reads (a status check, a list, a get) are not sent to the model. Before, the model asked about an agent checking whether its own order went through.
+- The model reads the request that started the task together with the latest message, not just a follow-up such as "make it 20, in two orders".
+- When the scope states every field a sensitive action needs and the call passed every check, a flag from the model alone becomes a note instead of a question. An injection flag still asks, and `"model_blocks": true` keeps the old behavior. Without a scope, nothing changes.
+
+**Wording fixes**, each with tests:
+- "upload to PyPI", "release to npm", "push to crates.io" and other public package registries count as a request to publish. `twine upload` (not to TestPyPI), `gem push` and `nuget push` count as publishing. Reported from an outside development workflow, where "upload to PyPI" was asked about as if the user hadn't asked to publish. `confirm_public` still asks before anything is made public; set it to `false` if your release flow publishes routinely.
+- Text in single quotes ('...' and ‘...’) is now treated as quoted, like double quotes. Apostrophes inside words ("customer's", "didn't") are not quotes.
+- Plain-text actions: the first verb is read ("Cancels the subscription" is a change, "Emails the notes" is a send, "Writes a summary" is not a change), and negated parts are ignored ("without cancelling or refunding anything" is not a refund).
+- With "up to $50 before tax", a gap now names the amount before tax: "The agent wants $78.40 before tax ($85.93 with tax)."
+
+**Results, rules only:**
+- `agent_gating_v2` went from 32/50 to 36/50 and `context_pairs_v1` from 19/28 to 21/28, both from reading plain-text actions better, with still no false alarms. Both sets were seen before, so treat these gains as optimistic.
+- `dev_fresh` and `multistep_v05` are unchanged.
+- Community trading cases: 14/16 exact, 8/9 risky stopped. The misses (13, 14) need v0.7.
+- Community provenance cases: 2/4, the expected baseline before provenance.
+
+**Also in the README:** the first result from an outside development workflow (on v0.6.0), and the TLA+ model of the dedupe, outcome and approval rules contributed by AngeYobo.
+
 ## v0.6.0
 
 **Structured scope, phase 1.** An app can now pass the task's scope with each check, and VexorGate compares the call with it field by field, in plain code. Without a scope, it reads the wording as before. The format and what each field does are in [docs/scope.md](docs/scope.md).

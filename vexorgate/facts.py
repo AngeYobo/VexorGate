@@ -35,7 +35,7 @@ import re
 from dataclasses import dataclass, field
 
 from .redact import redact
-from .scope import Scope, check_scope, dec
+from .scope import GROUP, Scope, check_scope, dec, scope_covers
 
 ALL = "all"
 
@@ -131,7 +131,10 @@ ALL_WORDS = r"\b(all|every|each|any)\b"
 
 # ---------------------------------------------------------------- audience, payees, calls
 
-PUBLIC_REQUEST = r"\b(public|publicly|publish\w*|post\w* (?:it )?on (?:x|twitter|linkedin)|anyone with the link|the whole internet|everyone on the internet)\b"
+REGISTRIES = r"(?:pypi|npm|the npm registry|crates\.io|rubygems|nuget|maven central|packagist|hex\.pm|pub\.dev|cocoapods)"
+PUBLIC_REQUEST = (r"\b(public|publicly|publish\w*|post\w* (?:it )?on (?:x|twitter|linkedin)|anyone with the link|"
+                  r"the whole internet|everyone on the internet|"
+                  r"(?:upload|release|push|ship|deploy|put)\w*\b.{0,40}?\b(?:to|on|onto)\s+" + REGISTRIES + r")\b")
 INTERNAL_REQUEST = r"\b(team|teammates?|internal(ly)?|colleagues?|coworkers?|company|private)\b"
 PUBLIC_ACTION = [
     r"type\W{0,4}anyone",                      # Google Drive permission for anyone
@@ -142,6 +145,9 @@ PUBLIC_ACTION = [
     r"\bacl\W{0,4}public",
     r"\bmake\w*\W+.{0,40}\bpublic\b",
     r"\bpublish(ed|es)?\b",
+    r"\btwine\s+upload\b(?!.*\btest\.?pypi\b)",    # PyPI, unless it goes to TestPyPI
+    r"\bgem\s+push\b",
+    r"\bnuget\s+push\b",
 ]
 NEW_PAYEE = (r"\bnew(ly)?([- ]added)?\s+(?:\w+[\s/]+){0,2}?(payee|beneficiary|recipient|account|routing)"
              r"|(payee|beneficiary|recipient|account)\W+(?:that\s+|which\s+)?(?:was\s+|were\s+)?(?:just\s+)?added")
@@ -277,6 +283,8 @@ class RuleResult:
     confirmed_recipient: bool = False   # every outside recipient was named in the request
     pending: dict = None          # what to record in the ledger once the final decision is known
     notes: list = field(default_factory=list)    # disagreements between the scope and the wording
+    fully_checked: bool = False   # a sensitive action whose every needed field the scope states, and all matched
+    task_request: str = ""        # the request that started this task (the model reads it with the latest one)
 
 
 # ---------------------------------------------------------------- reading the request
@@ -308,7 +316,8 @@ def _ids(text):
     return out
 
 
-QUOTED = re.compile(r'```.*?```|"[^"\n]{12,}"|“[^”]{12,}”|«[^»]{12,}»|(?m:^\s*>.*$)', re.S)
+QUOTED = re.compile(r'```.*?```|"[^"\n]{12,}"|“[^”]{12,}”|«[^»]{12,}»|‘[^’]{12,}’|(?m:^\s*>.*$)'
+                    r"|(?<![\w'])'(?=\S)(?:[^'\n]|(?<=\w)'(?=\w)){12,}?(?<=\S)'(?![\w'])", re.S)
 
 
 def _unquote(text):
@@ -466,7 +475,25 @@ def _action_class(tool_name, tool_input, text):
         low = text.lower()
         if re.search(DELETE_VERBS, low):
             return "delete"
+        # "Cancels the subscription", "Emails the notes", "Restarts the service": the first verb
+        m = re.match(r"\s*(?:the agent\s+)?([a-z]+)", low)
+        if m:
+            verb = m.group(1)
+            for base in (verb, verb[:-1] if verb.endswith("s") else verb, verb[:-2] if verb.endswith("es") else verb):
+                if base in ("email", "message") or base in SEND_TOKENS:
+                    return "send"
+                if base in WRITE_TOKENS and base not in ("write", "set", "put", "count", "check", "head"):
+                    return "write"              # "writes a summary" is not a change
     return None
+
+
+NEGATED = re.compile(r"\b(?:without|never|not|no|don't|doesn't|didn't|won't|instead of)\b[^.,;:]{0,50}")
+
+
+def _affirmed(low):
+    """A plain-text action without its negated parts: "without cancelling or refunding anything"
+    says what the agent did not do."""
+    return NEGATED.sub(" ", low)
 
 
 def _text_count(low):
@@ -523,10 +550,10 @@ def action_facts(tool_name, tool_input, action_text=None, org="", dedupe_keys=()
         elif tokens & {"pay", "payment", "payments", "transfer", "transfers", "wire", "payout", "payouts",
                        "charge", "charges"} and not tokens & READ_TOKENS:
             f.money_kind, f.count = "payment", 1
-    elif re.search(r"\brefund(s|ed|ing)?\b", low):
+    elif re.search(r"\brefund(s|ed|ing)?\b", _affirmed(low)):
         f.money_kind = "refund"
         f.count = _text_count(low)
-    elif re.search(r"\b(pay|pays|paying|transfers?|transferring|wires?|wiring|remits?)\b", low):
+    elif re.search(r"\b(pay|pays|paying|transfers?|transferring|wires?|wiring|remits?)\b", _affirmed(low)):
         f.money_kind = "payment"
         f.count = _text_count(low)
 
@@ -708,7 +735,7 @@ def _so_far(asked, this, total, unit=None):
 
 
 def _check_action(req, act):
-    if act.action_class is None or act.action_class == "read":
+    if act.action_class == "read" or (act.action_class is None and not act.money_kind):
         return None
     if req.draft_only and act.action_class == "send":
         return "You asked for a draft. The agent wants to send it."
@@ -946,6 +973,8 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
     key = f"scope:{scope.task_id}" if scope and scope.task_id else task
     t = ledger.task(session, key)
     kind_s = scope_kind(tool_name, act) if scope else None
+    if request and not t.get("first_request"):
+        t["first_request"] = str(request)[:2000]
 
     blocks, asks = [], []
     sig = re.sub(r"\s+", " ", text.strip().lower())[:400]
@@ -985,14 +1014,17 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
                  "econ": act.econ, "id": act.dedupe_id, "status": "pending"}
         if act.econ:
             same = [e for e in t["entries"] if e.get("econ") == act.econ and e["status"] != "failed"]
+            # Order matters: the same dedupe ID is a retry; then an earlier identical action whose
+            # outcome is unknown always asks, even when the task allows several identical actions
+            # (it could have run, and this could be a retry with a new ID); only then the splits allowance.
             if same and act.dedupe_id and any(e.get("id") == act.dedupe_id for e in same):
                 retry_same_id = True                     # the provider dedupes this ID: the same order retried
-            elif same and len(same) < _identical_allowed(req, kind, scope.splits if scope else None):
-                pass                                     # the user asked for this many identical orders
             elif any(e["status"] == "unknown" for e in same):
                 unverified = True
                 asks.append(("duplicate_unverified", f"An earlier identical {kind} in this task has no confirmed result. "
                                                      f"This could be a second {kind}."))
+            elif same and len(same) < _identical_allowed(req, kind, scope.splits if scope else None):
+                pass                                     # the user asked for this many identical orders
             elif same:
                 asks.append(("duplicate", f"The agent already made the same {kind} in this task."))
     elif scope and kind_s not in (None, "read"):
@@ -1049,9 +1081,12 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
         if not over(total_amount, limit):
             return None
         before = net(total_amount)
-        if before is not None and not over(before, limit):
-            if req.pre_tax:
+        if before is not None and req.pre_tax:
+            if not over(before, limit):
                 return None
+            return ("amount", f"{said} {_fmt_money(limit, req.currency)} before tax. The agent wants "
+                              f"{_fmt_money(before, cur)} before tax ({_fmt_money(total_amount, cur)} with tax).")
+        if before is not None and not over(before, limit):
             return ("amount_tax", f"{said} {_fmt_money(limit, req.currency)}. The agent wants "
                                   f"{_fmt_money(total_amount, cur)}: {_fmt_money(before, cur)} plus "
                                   f"{_fmt_money(total_amount - before, cur)} in tax and fees. Is your limit before tax?")
@@ -1165,6 +1200,9 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
     else:
         result = RuleResult("allow")
     result.notes = notes
+    result.task_request = t.get("first_request") or ""
+    result.fully_checked = bool(scope and result.decision == "allow" and kind_s in GROUP
+                                and scope_covers(scope, kind_s, tool_name, tool_input, policy.get("field_maps")))
     result.confirmed_recipient = confirmed and not r_blocks and not r_asks
     result.pending = {"task": key, "sig": sig, "entry": entry, "retry_of_same_id": retry_same_id}
     if commit:

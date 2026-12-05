@@ -160,9 +160,55 @@ gate.withdraw(aid)    # before it is used
 - The ask had already reserved the action, so the approved re-run is counted once, not twice.
 - When an approval exists but can't be used, `v.notes` says why: used, withdrawn, expired, or another revision.
 
+## Where the model runs with a scope
+
+- **Ordinary reads are not sent to the model** when a scope is passed. A status check after a timeout is what a careful agent should do. Without a scope, reads still go to the model, as before.
+- **The model reads the whole task:** the request that started it (or the scope's `request.text`) together with the latest message, not just a follow-up like "make it 20, in two orders".
+- **A fully checked action:** when the scope states every field a sensitive action needs (what strict mode would require) and the call passed every check, a flag from the model alone becomes a **note** in `v.notes`, not a question. An injection flag still asks, and with `"model_blocks": true` nothing changes.
+
 ## Fingerprints
 
-`vexorgate.scope.canonical(obj)` gives sorted keys, no whitespace and UTF-8, following RFC 8785 for keys and strings. Scopes contain no floats, so number formatting never matters for them. `fingerprint(obj)` is the SHA-256 of that form. `text_sha256(text)` hashes the exact UTF-8 bytes, with no trimming or normalizing.
+`vexorgate.scope.canonical(obj)` gives RFC 8785 (JCS): keys sorted by UTF-16 code units, no whitespace, UTF-8, JCS string escaping. Scopes contain no floats, so for them this is exactly JCS. (Call fingerprints may hash tool arguments that contain floats; those numbers use Python's shortest form, which can differ from JCS for very large or very small values. Call fingerprints are an audit link only.) `canonical_strict(obj)` refuses floats and integers above 2^53.
+
+- `Scope.fp`, the **scope fingerprint**, is the SHA-256 of the scope's canonical form with `task_id` and `revision` always included (`revision` defaults to 1). So every revision has a different fingerprint, even when the app leaves `revision` out.
+- `call_fingerprint(tool, args)` hashes the tool name and its arguments, minus volatile fields (timestamps, trace IDs, attempt numbers).
+- `text_sha256(text)` hashes the exact UTF-8 bytes, with no trimming or normalizing.
+
+## Decision records
+
+Every check returns a **decision record** in `v.record` (and `vexorgate check` prints it). It is meant for audit logs and for authorization layers that make a decision binding:
+
+```json
+{
+  "record_version": "0.1",
+  "vexorgate": "0.6.1",
+  "decision": "ask",
+  "reasons": ["rule:duplicate_unverified"],
+  "gap": "An earlier identical order in this task has no confirmed result. This could be a second order.",
+  "notes": [],
+  "scope": { "task_id": "t-1", "revision": 1, "fingerprint": "<sha256>" },
+  "call": { "tool": "broker.orders.create", "fingerprint": "<sha256>", "dedupe_id": "c-78" },
+  "approval": null,
+  "checked_at": "2026-12-05T13:50:00Z",
+  "record_hash": "<sha256>"
+}
+```
+
+- **Integers, strings, booleans, lists and objects only. No floats.** It's canonicalized with RFC 8785, and `record_hash` is the SHA-256 of that form without the `record_hash` field.
+- **The schema** is [docs/schemas/decision-record-0.1.json](schemas/decision-record-0.1.json). `vexorgate.record.validate_record(rec)` checks a record against it, and checks its hash, without extra packages.
+- **`scope.fingerprint`** is what an authorization layer binds as the state the decision was made against. A new revision changes it.
+- **`call.fingerprint` is an audit link only.** It leaves out volatile fields, so it can't stand in for an intent hash. An authorization layer hashes the full action as executed, its own way.
+- **`approval.expires_at`** is set when a person's approval was used. An authorization based on it shouldn't outlive it.
+- The record isn't signed. Signing belongs to the authorization layer.
+
+Mapping for authorization layers: allow → authorize, ask → step-up (a person approves; feed it back with `gate.approve`, so the ledger counts the action once), block → deny, error → deny.
+
+## Stability
+
+From v0.6.1:
+- **Within one version** (`scope_version` 0.2, `record_version` 0.1), nothing changes: the canonical form, the scope fingerprint, the record hash and the fields stay exactly as documented.
+- **Any change gets a new version** (for example `record_version` 0.2 with its own schema file), announced in the CHANGELOG.
+- **Across 0.x versions, fields are only added,** never renamed, removed or given a new meaning.
 
 ## Not in v0.6 (phase 2, v0.7)
 

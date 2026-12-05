@@ -95,6 +95,8 @@ def main(argv=None):
             out["notes"] = v.notes
         if v.scope:
             out["scope"] = v.scope
+        if v.record:
+            out["record"] = v.record
         out.update({"scores": v.scores, "latency_ms": round(v.latency_ms, 1), "cost": v.cost})
         print(json.dumps(out, indent=2))
         return 0

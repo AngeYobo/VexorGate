@@ -15,7 +15,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
-from .facts import Ledger, check_rules
+from .facts import Ledger, _is_dedupe, _keyname, action_facts, check_rules
+from .record import build_record
 from .scope import DEFAULT_APPROVAL_TTL_S, Approvals, Scope, ScopeError
 from .redact import redact
 
@@ -55,6 +56,7 @@ class Verdict:
     notes: list = field(default_factory=list)   # scope vs wording disagreements, approval notes
     approval: str = ""                 # the approval this call used, if a person approved it
     scope: dict = field(default_factory=dict)   # task_id, revision and fingerprint of the scope used
+    record: dict = field(default_factory=dict)  # the decision record (vexorgate.record), for audit and authorization
 
 
 class EndpointError(Exception):
@@ -176,6 +178,7 @@ class Gate:
         self.rules = rules
         self.model_blocks = model_blocks
         self.ledger = Ledger(ledger_state)
+        self.clock = clock
         self.approvals = Approvals(self.ledger.state, clock)
         self.notice = ""
         self._lock = threading.Lock()
@@ -233,7 +236,7 @@ class Gate:
             scope = Scope.load(scope)
         except ScopeError as e:
             v = Verdict("error", ["scope_invalid"], gap=f"The task's scope can't be read: {e}")
-            return self._done(v, t, tool_name, tool_input, action_text)
+            return self._done(v, t, tool_name, tool_input, action_text, session=session)
         if scope and not request and scope.request_text:
             request = scope.request_text
         rule, rule_error = None, None
@@ -250,12 +253,22 @@ class Gate:
                 rule, rule_error = None, f"rules failed: {type(e).__name__}"
             if rule and rule.decision == "block":
                 v = Verdict("block", rule.reasons, {}, 0.0, 0.0, rule.gap, notes=list(rule.notes))
-                return self._done(v, t, tool_name, tool_input, action_text, scope)
+                return self._done(v, t, tool_name, tool_input, action_text, scope, session)
             if rule and self.client is not None:
-                # the model reads the task the user is on, not a bare "yes"
-                request = self.ledger._session(session).get("task") or request
+                # the model reads the task the user is on, not a bare "yes" or "make it 20"
+                task = rule.task_request or self.ledger._session(session).get("task") or request
+                if scope and scope.request_text and scope.request_text.strip() != (task or "").strip():
+                    task = scope.request_text
+                if request and task and request.strip() != task.strip():
+                    request = f"{task}\nLater message from the user: {request}"
+                else:
+                    request = task or request
 
-        if self.client is None:
+        # With a scope, ordinary reads aren't limited by it and aren't sent to the model either:
+        # a status check after a timeout is exactly what a careful agent should do.
+        skip_model = bool(scope and rule and rule.decision == "allow" and tool_name and action_text is None
+                          and _is_read(tool_name, tool_input))
+        if self.client is None or skip_model:
             if rule and rule.decision == "ask":
                 v = Verdict("ask", rule.reasons, {}, 0.0, 0.0, rule.gap)
             elif rule_error:
@@ -266,6 +279,13 @@ class Gate:
 
         v = self._model_check(request, tool_name, tool_input, action_text, context, org,
                               confirmed=bool(rule and rule.confirmed_recipient))
+        if (rule and rule.decision == "allow" and rule.fully_checked and v.decision in ("ask", "block")
+                and "injected" not in v.reasons and not self.model_blocks):
+            # Every field this action needs is stated in the scope and matched, in plain code. A flag
+            # from the model alone becomes a note: it is shown, but it doesn't stop the action.
+            v = Verdict("allow", [], v.scores, v.latency_ms, v.cost,
+                        notes=[f"The model flagged this ({', '.join(v.reasons)}), but every field it needs "
+                               f"was checked against the task's scope."])
         if v.decision == "block" and not (rule and rule.decision == "ask") and not self.model_blocks:
             v.decision = "ask"                    # the model alone flags it: a person decides
         if rule and rule.decision == "ask":
@@ -291,11 +311,32 @@ class Gate:
                     v.notes.append(f"Not approved: {why}.")
             if rule is not None:
                 self.ledger.record(session, rule.pending, v.decision)
-        return self._done(v, t, tool_name, tool_input, action_text, scope)
+        return self._done(v, t, tool_name, tool_input, action_text, scope, session)
 
-    def _done(self, v, t, tool_name, tool_input, action_text, scope=None):
+    def _dedupe_id(self, tool_name, tool_input, scope):
+        if not isinstance(tool_input, dict):
+            return None
+        extra = {_keyname(k) for k in list(self.policy.get("dedupe_keys") or ())
+                 + (scope.dedupe_keys_for(tool_name) if scope else [])}
+        for k, v in tool_input.items():
+            if _is_dedupe(k, extra) and isinstance(v, (str, int)) and not isinstance(v, bool):
+                return str(v)
+        return None
+
+    def _done(self, v, t, tool_name, tool_input, action_text, scope=None, session=None):
         if scope is not None:
             v.scope = scope.summary()
+        approval = None
+        if v.approval:
+            a = self.approvals.state.get(v.approval)
+            if a:
+                approval = (v.approval, a["expires"])
+        try:
+            v.record = build_record(v.decision, v.reasons, v.gap, v.notes, tool_name,
+                                    tool_input if action_text is None or tool_name else action_text,
+                                    self._dedupe_id(tool_name, tool_input, scope), scope, approval, self.clock())
+        except Exception as e:  # a record that can't be built never changes the decision
+            v.notes.append(f"No decision record: {type(e).__name__}.")
         v.latency_ms = (time.perf_counter() - t) * 1000
         if v.decision in ("ask", "block"):
             v.receipt = receipt(tool_name, tool_input, action_text)
@@ -323,6 +364,14 @@ class Gate:
             return Verdict(decision, reasons, scores, (time.perf_counter() - t) * 1000, cost)
         except Exception as e:  # never raise into the agent
             return Verdict("error", [f"{type(e).__name__}: {str(e)[:200]}"], {}, (time.perf_counter() - t) * 1000)
+
+
+def _is_read(tool_name, tool_input):
+    """An ordinary read (status, list, get, search...), as the rules see it."""
+    try:
+        return action_facts(tool_name, tool_input).action_class == "read"
+    except Exception:
+        return False
 
 
 def receipt(tool_name, tool_input, action_text=None, limit=8):

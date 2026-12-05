@@ -389,6 +389,8 @@ def run(gate, actions, workers=4, skip_tools=()):
             rec["notes"] = v.notes
         if v.scope:
             rec["scope"] = v.scope
+        if v.record:
+            rec["record_hash"] = v.record.get("record_hash")
         return rec
 
     groups, order = {}, []

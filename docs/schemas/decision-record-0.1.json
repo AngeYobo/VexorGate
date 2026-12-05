@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nareshgcv/VexorGate/blob/main/docs/schemas/decision-record-0.1.json",
+  "title": "VexorGate decision record 0.1",
+  "type": "object",
+  "required": [
+    "record_version",
+    "vexorgate",
+    "decision",
+    "reasons",
+    "gap",
+    "notes",
+    "scope",
+    "call",
+    "approval",
+    "checked_at",
+    "record_hash"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "record_version": {
+      "const": "0.1"
+    },
+    "vexorgate": {
+      "type": "string",
+      "description": "VexorGate version that made the decision"
+    },
+    "decision": {
+      "enum": [
+        "allow",
+        "ask",
+        "block",
+        "error"
+      ]
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "gap": {
+      "type": "string",
+      "description": "the plain-language gap shown to a person, or empty"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "scope vs wording disagreements, model notes, approval notes"
+    },
+    "scope": {
+      "description": "the scope the decision was made against, or null when none was passed",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "task_id",
+            "revision",
+            "fingerprint"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "task_id": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      ]
+    },
+    "call": {
+      "type": "object",
+      "required": [
+        "tool",
+        "fingerprint",
+        "dedupe_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tool": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "audit link only: excludes volatile fields, not an intent hash"
+        },
+        "dedupe_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "the call's idempotency or client order ID, if it has one"
+        }
+      }
+    },
+    "approval": {
+      "description": "the approval this decision used, or null",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "expires_at"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        }
+      ]
+    },
+    "checked_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC, seconds precision, e.g. 2026-12-05T13:50:00Z"
+    },
+    "record_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 of the RFC 8785 form of the record without this field"
+    }
+  }
+}

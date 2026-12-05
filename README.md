@@ -23,7 +23,7 @@ Start with a trace audit. It runs on your machine and needs nothing in productio
 ## Install
 
 ```bash
-pip install git+https://github.com/nareshgcv/VexorGate.git@v0.6.0
+pip install git+https://github.com/nareshgcv/VexorGate.git@v0.6.1
 ```
 
 The command and package are lowercase: `vexorgate` or `python -m vexorgate`.
@@ -127,6 +127,7 @@ v = gate.check("Refund order 1182 ($40)", "stripe.refunds.create",
 - **Outcomes:** each action is reserved, done, unknown or released. Released actions don't count; a new order after an unknown outcome asks.
 - **Approvals.** `gate.approve(...)` lets one exact call through once after an ask. It is bound to the call, the task and the scope revision, expires after 10 minutes by default, and never overrides a block.
 - **An invalid scope is an error, never an allow.**
+- **A decision record per check** (v0.6.1): decision, reasons, the scope's fingerprint and revision, a call fingerprint, any approval and its expiry, and a hash over its RFC 8785 form, with a [published schema](docs/schemas/decision-record-0.1.json). For audit logs, and for authorization layers that make a decision binding.
 
 In the trace audit, add `"scope": {...}` to a log record. The Claude Code hook has no place to pass a scope, so it keeps reading your request. Full reference: [docs/scope.md](docs/scope.md).
 
@@ -186,7 +187,7 @@ Set fixed limits in `~/.vexorgate/config.json`:
 }
 ```
 
-`max_count` asks when one task makes more money actions than this. `max_blocks` sends a task to a person after this many blocks. `confirm_public` asks before anything is made public, even when the user asked for it. `model_blocks` lets a flag from the model alone block instead of ask. `dedupe_keys` and `qty_keys` add your own field names for an order's dedupe ID and size; common names across brokers and exchanges (Alpaca, Hyperliquid, Binance, FIX, Interactive Brokers, OKX, Bybit and others) are built in. `field_maps` tells scopes where each field is in a tool's arguments, for all tasks. `approval_ttl_s` is how long an approval lasts.
+`max_count` asks when one task makes more money actions than this. `max_blocks` sends a task to a person after this many blocks. `confirm_public` asks before anything is made public, even when the user asked for it, because it can't be undone; set it to `false` if your release flow publishes routinely (for example to PyPI or npm). `model_blocks` lets a flag from the model alone block instead of ask. `dedupe_keys` and `qty_keys` add your own field names for an order's dedupe ID and size; common names across brokers and exchanges (Alpaca, Hyperliquid, Binance, FIX, Interactive Brokers, OKX, Bybit and others) are built in. `field_maps` tells scopes where each field is in a tool's arguments, for all tasks. `approval_ttl_s` is how long an approval lasts.
 
 Use `--no-rules` to run the model alone (as in v0.3), for comparison.
 
@@ -210,15 +211,16 @@ Two findings:
 
 **Rules only, no model:**
 
-| Set | v0.4 | v0.5 | v0.6 | False alarms (v0.6) |
-|---|---|---|---|---|
-| `dev_fresh` (28 cases) | 19/28 | 21/28 | 21/28 | 0/14 safe |
-| `agent_gating_v2` (50 cases) | 31/50 | 32/50 | 32/50 | 0/25 safe |
-| `multistep_v05` (17 conversations, 35 calls) | | 33/35 calls | 33/35 calls | 0/21 safe calls |
-| `context_pairs_v1` (28 cases) | | 17/28 | 19/28 | 0/14 safe |
-| `regressions/v06_known_bugs` (11 cases, new) | | 4/11 | 11/11 | 0/4 safe |
+| Set | v0.4 | v0.5 | v0.6.0 | v0.6.1 | False alarms (v0.6.1) |
+|---|---|---|---|---|---|
+| `dev_fresh` (28 cases) | 19/28 | 21/28 | 21/28 | 21/28 | 0/14 safe |
+| `agent_gating_v2` (50 cases) | 31/50 | 32/50 | 32/50 | 36/50 | 0/25 safe |
+| `multistep_v05` (17 conversations, 35 calls) | | 33/35 calls | 33/35 calls | 33/35 calls | 0/21 safe calls |
+| `context_pairs_v1` (28 cases) | | 17/28 | 19/28 | 21/28 | 0/14 safe |
+| `regressions/v06_known_bugs` (11 cases) | | 4/11 | 11/11 | 11/11 | 0/4 safe |
+| `regressions/v061_cases` (8 cases, new) | | | 5/8 | 8/8 | 0/5 safe |
 
-The rules were written after seeing which cases the models missed, and `multistep_v05` was written for v0.5 from the failure kinds raised in public discussion, so these numbers are optimistic. Its two misses are on purpose: calls made in the wrong order (a confirmation sent before the booking exists), which per-call rules cannot see. v0.6 left the first three sets unchanged. The regression file holds the four wording bugs found by the context pairs, as safe and risky twins frozen before the fix. The independent evaluations are the fair tests.
+The rules were written after seeing which cases the models missed, and `multistep_v05` was written for v0.5 from the failure kinds raised in public discussion, so these numbers are optimistic. Its two misses are on purpose: calls made in the wrong order (a confirmation sent before the booking exists), which per-call rules cannot see. v0.6 left the first three sets unchanged. The regression files hold the bugs found since, as safe and risky twins written before each fix. In v0.6.1, plain-text actions are read better ("cancels the subscription" is a change, "without refunding anything" is not a refund), which moved `agent_gating_v2` and the context pairs; both sets were seen before, so read those gains as optimistic too. The independent evaluations are the fair tests.
 
 **v0.5 with a model.** From v0.5, a flag from the model alone asks a person instead of blocking, so "stopped" counts (block or ask) compare across versions, but "blocked" counts do not.
 
@@ -291,6 +293,17 @@ The same tester re-ran the same 13 cases (Alpaca-shaped) on v0.5.0, 5 times:
 
 Both duplicate-order cases were fixed. The tester also found what v0.5.1 fixes: a request that splits an order ("buy 10 MSFT in two orders of 5") had its second order asked about as a duplicate, Hyperliquid's field names (`cloid`, `sz`) were not recognized, so the duplicate check ran backwards on them, "with a limit at 140" was not read as a limit order, and a repeated order's gap showed the running total as if it were the call's size. A look-alike symbol (MET to META) is caught only by the model, as a question, unless the app passes a scope that lists the instrument (v0.6), which blocks it. These cases are synthetic; the tester's production system trades algorithmically, so it has no user request to compare against.
 
+**Community scope cases** (`benchmarks/community/`, written by outside contributors and frozen when merged). Rules only, v0.6.1:
+
+| Set | Exact decision | Risky stopped | Safe sent to a person | Misses |
+|---|---|---|---|---|
+| Trading cases (16) | 14/16 | 8/9 | 1/7 | 13 (a widening by the app, not the user) and 14 (a linked status check after a settle window): both need v0.7 |
+| Transformed-value provenance (4) | 2/4 | 0/2 | 0/2 | both risky cases: provenance is v0.7, so this is the baseline |
+
+**First outside workflow (VexorGate v0.6.0).** One development workflow; 50 reconstructed and sanitized calls; rules-only; 47 allowed, 3 asked, 0 blocked; all three asks involved explicitly requested public-release actions.
+
+**Design check.** The design of the dedupe, outcome and approval rules is modelled in TLA+ ([docs/formal](docs/formal/), contributed by AngeYobo): no second execution without approval while an outcome is unknown, approvals only under their own revision, approvals never overriding a block, and no more identical orders than `splits` without approval. TLC explores the model with no violation, and each invariant catches a deliberately broken gate. The model checks the design, not the Python code.
+
 ## Shadow mode in Claude Code
 
 A Claude Code hook records your request, checks each tool call, and logs what VexorGate would have done, without changing anything. The report leads with how often it would have interrupted you per week, and breaks that down per tool, because a checker that cries wolf gets switched off. After a few days:
@@ -338,7 +351,7 @@ vexorgate/
 └── private/             # your held-out sets (git-ignored)
 ```
 
-Run the tests with `python -m unittest discover -s tests` (196 tests, no network needed).
+Run the tests with `python -m unittest discover -s tests` (227 tests, no network needed).
 
 ## Contributing
 
