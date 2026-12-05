@@ -1,0 +1,60 @@
+# Formal model: approvals, dedupe and outcome states (v0.6)
+
+`VexorGateGate.tla` models the gate decision for one task: dedupe keys, the
+outcome ledger (reserved / done / unknown / released), single-use approvals
+bound to the scope revision, and blocks. Amendments are out of scope (v0.7):
+a revision is modeled only as a narrowing that may block more calls.
+
+## Invariants
+
+| Invariant | Property |
+|---|---|
+| `I1_NoAutoSecondWhileUnknown` | A call for an action that already has a call in `unknown` under another dedupe key never executes without a human approval. |
+| `I2_ApprovalBoundToRevision` | An approval only enables execution under the scope revision it was given for. |
+| `I3_ApprovalNeverOverridesBlock` | A call the rules block never executes, approved or not. |
+| `I4_NoUnapprovedOverfill` | The venue never applies more orders for an action than `limits.splits` allows, unless a human approved one of them. |
+
+Single use is structural: execution marks the approval used, and only unused approvals are valid.
+
+## Run
+
+```
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -deadlock VexorGateGate.tla
+```
+
+`tla2tools.jar`: https://github.com/tlaplus/tlaplus/releases
+
+With `Actions = {"buy5MSFT"}`, `Keys = {"k1","k2"}`, `Splits = 1`, `MaxRev = 2`:
+78,992 distinct states, depth 27, no violation, about 3 s.
+Reproduced on a second machine (WSL2, TLC 2026.12.03): same state count, no violation.
+
+## Mutation check
+
+Each invariant was checked against a deliberately broken gate:
+
+| Mutation | Caught by |
+|---|---|
+| approval valid under any revision | `I2` |
+| an approval turns a block into an ask | `I3` |
+| `unknown` treated like `released` (not counted, no ask) | `I1`, 4-step trace: order k1, response lost but applied, new order k2 auto-allowed |
+
+The last trace is the v0.5 behavior on a lost response with a new client order ID
+(case `ange-d2-04` in `benchmarks/community/trading_cases_ange_d2.jsonl`).
+
+To reproduce it, run on a copy:
+
+```
+mkdir -p mut && sed -e '/ELSE IF UnknownSibling(c) THEN "ask"/d' \
+  -e 's/{"reserved", "done", "unknown"}/{"reserved", "done"}/' \
+  VexorGateGate.tla > mut/VexorGateGate.tla && cp VexorGateGate.cfg mut/ \
+  && cd mut && java -XX:+UseParallelGC -cp ../tla2tools.jar tlc2.TLC -deadlock VexorGateGate.tla
+```
+
+Expected: `Invariant I1_NoAutoSecondWhileUnknown is violated`, with a 4-state trace:
+order k1, response lost but applied, order k2 auto-allowed.
+
+## Limits
+
+- One task, one or a few actions. No amendments, provenance, order rules or time.
+- Settle windows and linked evidence are modeled as a `Resolve` step that agrees with what the venue applied; the window itself is not modeled.
+- `-deadlock` is needed because a finished task has no further steps.
