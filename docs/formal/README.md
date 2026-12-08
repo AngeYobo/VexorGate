@@ -58,3 +58,10 @@ order k1, response lost but applied, order k2 auto-allowed.
 - One task, one or a few actions. No amendments, provenance, order rules or time.
 - Settle windows and linked evidence are modeled as a `Resolve` step that agrees with what the venue applied; the window itself is not modeled.
 - `-deadlock` is needed because a finished task has no further steps.
+
+## Splits = 2
+
+`VexorGateGate_splits2.cfg` runs the same model with `Splits = 2`: 125,428 distinct states, no violation.
+This is the configuration where the v0.6.0 check-order bug (unknown checked after the splits allowance, fixed in 0.6.1) diverged from the spec. With `Splits = 1` that path cannot appear.
+
+    java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -deadlock -config VexorGateGate_splits2.cfg VexorGateGate.tla
