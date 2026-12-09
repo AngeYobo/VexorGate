@@ -1,7 +1,8 @@
 # Mapping: VexorGate decision records to OxDeAI AuthorizationV1
 
-Status: draft. Written by the OxDeAI side, against VexorGate decision record 0.1
-(v0.6.1, `docs/schemas/decision-record-0.1.json`) and OxDeAI AuthorizationV1
+Status: maintained by the OxDeAI project. VexorGate guarantees only the fields
+of decision record 0.1. Written against VexorGate v0.6.1
+(`docs/schemas/decision-record-0.1.json`) and OxDeAI AuthorizationV1
 (SPEC.md §4, v1.2, at oxdeai/oxdeai e288167).
 
 ## Roles
@@ -22,8 +23,11 @@ defines how a decision record becomes an authorization.
 
 1. The app sends the call and the task scope to VexorGate.
 2. VexorGate returns a decision record (`v.record`).
-3. The OxDeAI PDP validates the record (`validate_record`, including `record_hash`),
-   then maps the decision (below).
+3. The OxDeAI PDP validates the record, including `record_hash`, then maps the
+   decision (below). In Python, `vexorgate.record.validate_record()` does both.
+   Elsewhere, the same check is: validate against
+   `docs/schemas/decision-record-0.1.json`, then recompute `record_hash` as the
+   SHA-256 of the RFC 8785 form of the record without the `record_hash` field.
 4. On `allow`, the PDP issues an `AuthorizationV1` bound to the exact action and
    to the scope the decision was made under.
 5. The PEP verifies the authorization at the execution boundary (SPEC.md §4,
@@ -99,6 +103,10 @@ an allow.
 - the OxDeAI policy's maximum lifetime for this action type
 - `approval.expires_at`, when the decision used an approval
 - the scope's `expires_at`, when set
+
+Decision record 0.1 does not carry the scope's `expires_at`, only `scope.task_id`,
+`scope.revision` and `scope.fingerprint`. The PDP takes `expires_at` from the scope
+the app holds, the same scope whose fingerprint appears in the record.
 
 An authorization never outlives the approval or the scope it came from.
 
