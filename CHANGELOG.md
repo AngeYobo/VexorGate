@@ -2,6 +2,25 @@
 
 Each change notes what prompted it, so results can be read next to the reason for the change.
 
+## v0.7.0
+
+Focused on money and customer actions. Prompted by the community trading cases (case 14: a status check after a timeout) and by the scope proposal's draft 2.2.
+
+**Linked evidence and settle windows.** An action with an unknown outcome (a timeout, a lost response) can now be resolved by a later status check whose arguments contain its dedupe ID. What that check can prove is set per tool by the app, in the policy or a trace record's `"config"`, never taken from tool output:
+- `window` mode (`"settle": {"tool": {"mode": "window", "seconds": 5}}`, or the short form `"settle_windows": {"tool": 5}`): "filled" makes it done, "cancelled" or "rejected" releases it, and "not found" releases it only when checked at least that many seconds after the action.
+- `status_only` mode: only an explicit status resolves it. "Not found" proves nothing, for queued or asynchronous flows.
+- Silence resolves nothing, an unlinked check (a list of open orders) resolves nothing, a tool with no settle rule is never resolved automatically, and evidence never reopens an action already settled.
+- New: `gate.observe(session, tool_name, tool_input, result, at=None)`, and `gate.check(..., at=...)` for when the action was made. The trace audit reads `"ts"` on messages, tool calls and records, and calls `observe` for each logged result; results show `resolved`. The Claude Code hook calls it on `PostToolUse`.
+
+**Safe parallel calls.** The action is now reserved during the check, under the same lock as the rules and before the model is asked. Before, it was stored after the model answered, so two calls checked at the same moment could both pass a limit that only one of them fit (for example two $60 refunds under a $100 task total). Now one is allowed and the other blocked. This affected apps that share one `Gate` across threads with a model; the Claude Code hook holds a session lock for the whole check, and the trace audit runs one conversation's calls in order, so neither was affected. A blocked action's reservation is voided and never counts. Tests run two checks in parallel with a slow model, and fail on the old order.
+
+**Claude Code hook:**
+- A tool result that reads as a timeout or no response now marks the action `unknown`, as the trace audit already did. Before, the hook marked it done.
+- `PostToolUse` only settles the last action when it is the same tool, so a later tool's result can't settle an earlier order.
+- The hook reads the same events with other field names (`hookEventName`, `sessionId`, `toolName`, `toolInput`/`toolArgs`, `toolResponse`, `userPrompt`, and events such as `BeforeTool`), for other coding assistants in shadow mode. Its answers stay in Claude Code's format.
+
+**Results, rules only:** no decision changed on `dev_fresh`, `agent_gating_v2`, `multistep_v05`, `context_pairs_v1` or the regression files. Community trading cases: 15/16 exact (was 14/16), 8/9 risky stopped, 0/7 safe sent to a person (was 1/7). Case 14 is now allowed; case 13 (a widening by the app) needs amendments, planned for v0.8 with provenance, order rules and sensitive reads. Provenance cases unchanged at 2/4. The MCP proxy moves to v0.7.1.
+
 ## v0.6.1
 
 **Security fix (low severity), reported privately by AngeYobo.** In v0.5.1 to v0.6.0, when a task allowed several identical orders (`limits.splits` above 1, or "in two orders of 5" in the request), an identical order with a **new** dedupe ID was allowed without asking while the first order's outcome was unknown (a timeout, a lost response). The check for "the user asked for this many identical orders" ran before the check for "an earlier one has no confirmed result", so a possible retry of an order that had already run passed as the next tranche. The count and quantity limits still held, so nothing could exceed what the task allowed; what was lost was the question to a person. Now an identical order with an unknown outcome always asks first; a retry with the same dedupe ID is still the same order and is allowed. The new order matches the formal model in `docs/formal/`. Cases written before the fix: `benchmarks/regressions/v061_cases.jsonl` (3 of 8 were wrong on v0.6.0, all 8 are right now).

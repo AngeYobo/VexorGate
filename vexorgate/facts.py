@@ -35,6 +35,7 @@ import re
 from dataclasses import dataclass, field
 
 from .redact import redact
+from . import evidence
 from .scope import GROUP, Scope, check_scope, dec, scope_covers
 
 ALL = "all"
@@ -821,34 +822,94 @@ class Ledger:
                 qty += e.get("qty") or 0
         return n, amount, qty
 
-    def record(self, session, pending, decision):
-        """Store the call once the final decision is known. Blocked calls never ran, so they
-        never use up the budget; they still count toward the repeated-call and repeated-block checks."""
+    def reserve(self, session, pending):
+        """Reserve the action at check time, before the final decision is known, so a second call
+        checked at the same moment already sees it in counts, totals and duplicate checks.
+        Returns a handle for finalize(). Call both under the same lock as the check."""
+        if not pending:
+            return None
+        entry = pending.get("entry")
+        if not entry or pending.get("retry_of_same_id"):
+            return {"task": pending["task"][:500], "idx": None}
+        t = self.task(session, pending["task"])
+        e = dict(entry)
+        e["tentative"] = True
+        t["entries"].append(e)
+        return {"task": pending["task"][:500], "idx": len(t["entries"]) - 1}
+
+    def finalize(self, session, pending, handle, decision):
+        """Settle a reservation once the final decision is known. A blocked action never ran: its
+        reservation is voided and never counts. It still counts toward the repeated-call and
+        repeated-block checks."""
         if not pending:
             return
         t = self.task(session, pending["task"])
         sig = pending["sig"]
         t["calls"][sig] = t["calls"].get(sig, 0) + 1
         s = self._session(session)
+        e = None
+        if handle and handle.get("idx") is not None and handle["idx"] < len(t["entries"]):
+            e = t["entries"][handle["idx"]]
+            e.pop("tentative", None)
         if decision == "block":
             t["blocks"] += 1
+            if e is not None:
+                e["status"], e["voided"] = "failed", True
             s["last"] = None
             return
-        entry = pending.get("entry")
-        if entry and not pending.get("retry_of_same_id"):
-            e = dict(entry)
+        if e is not None:
             if decision == "ask":
                 e["asked"], e["sig"] = True, sig       # waits for a person; replaced if re-run after approval
-            t["entries"].append(e)
-            s["last"] = [pending["task"][:500], len(t["entries"]) - 1]
+            s["last"] = [handle["task"], handle["idx"]]
         else:
             s["last"] = None
 
-    def settle(self, session, outcome, dedupe_id=None):
+    def record(self, session, pending, decision):
+        """Store the call once the final decision is known (reserve and finalize in one step).
+        Blocked calls never ran, so they never use up the budget."""
+        if not pending:
+            return
+        handle = self.reserve(session, pending) if decision != "block" else None
+        self.finalize(session, pending, handle, decision)
+
+    def observe(self, session, tool_name, tool_input, result, at=None, config=None):
+        """Linked evidence: a status check's result for an action still reserved or unknown.
+
+        The check is linked when one of its arguments equals the action's dedupe ID. What the
+        result can conclude depends on the settle rule for the action's tool (see
+        vexorgate.evidence): with no rule, nothing is resolved automatically. Returns
+        (dedupe_id, new status) when an action was resolved, else None."""
+        ids = evidence.linked_ids(tool_input)
+        if not ids:
+            return None
+        verdict = evidence.status_verdict(result)
+        if verdict is None:
+            return None
+        observed = evidence.to_epoch(at)
+        s = self._session(session)
+        for t in s["tasks"].values():
+            for e in reversed(t["entries"]):
+                if e.get("voided") or e.get("id") is None or e["id"] not in ids:
+                    continue
+                if e["status"] not in ("pending", "unknown"):
+                    return None                    # already settled: evidence doesn't reopen it
+                rule = evidence.settle_rule(config, e.get("tool"))
+                if rule is None:
+                    return None
+                new = evidence.resolve(e, verdict, rule, observed)
+                if new is None:
+                    return None
+                e["status"] = new
+                e["evidence"] = {"tool": str(tool_name or ""), "verdict": verdict}
+                return e["id"], new
+        return None
+
+    def settle(self, session, outcome, dedupe_id=None, tool=None):
         """Record what happened to an allowed action: done (ok), released (failed or cancelled)
         or unknown. Without dedupe_id it is the last allowed action; with it, the latest action
         that carried that idempotency or client order ID. A released action no longer counts,
-        so a corrected retry is not counted twice."""
+        so a corrected retry is not counted twice. With tool, the last action is settled only
+        if it was made with that tool (a hook's result for another tool never settles it)."""
         status = OUTCOME_ALIASES.get(str(outcome).lower())
         if status not in ("ok", "failed", "unknown"):
             return False
@@ -856,7 +917,7 @@ class Ledger:
         if dedupe_id is not None:
             for t in s["tasks"].values():
                 for e in reversed(t["entries"]):
-                    if e.get("id") == str(dedupe_id):
+                    if e.get("id") == str(dedupe_id) and not e.get("voided"):
                         e["status"] = status
                         return True
             return False
@@ -865,6 +926,8 @@ class Ledger:
         key, idx = s["last"]
         entries = s["tasks"].get(key, {}).get("entries", [])
         if 0 <= idx < len(entries):
+            if tool is not None and entries[idx].get("tool") and entries[idx]["tool"] != tool:
+                return False
             entries[idx]["status"] = status
             return True
         return False
@@ -937,13 +1000,16 @@ def _scope_notes(scope, req, limits, kind):
 
 
 def check_rules(request, tool_name, tool_input, action_text=None, org="", policy=None,
-                ledger=None, session=None, commit=True, scope=None, now=None, approved_rerun=False):
+                ledger=None, session=None, commit=True, scope=None, now=None, approved_rerun=False, at=None):
     """Compare request facts with call facts. Returns a RuleResult (allow means no rule fired).
 
     scope: an optional structured scope (dict, JSON string or vexorgate.scope.Scope). It decides
     the fields it states; the wording is still read, the narrower of the two is followed, and
     disagreements are shown in the gap and in result.notes (a disagreement on money asks).
     An invalid scope raises ScopeError: the Gate turns that into an error, never an allow.
+
+    at: when the call was made (epoch seconds or ISO 8601), stored with the action so linked
+    evidence can tell whether a status check came after the settle window.
 
     approved_rerun=True: a person approved this exact call after an ask. The ask already reserved
     it in the ledger, so that reservation is released and this check counts it once.
@@ -1011,7 +1077,7 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
     if kind:
         n_new = act.count if isinstance(act.count, int) else 0
         entry = {"kind": kind, "n": n_new, "amount": act.amount or 0, "qty": act.qty or 0,
-                 "econ": act.econ, "id": act.dedupe_id, "status": "pending"}
+                 "econ": act.econ, "id": act.dedupe_id, "status": "pending", "tool": tool_name or "", "at": evidence.to_epoch(at)}
         if act.econ:
             same = [e for e in t["entries"] if e.get("econ") == act.econ and e["status"] != "failed"]
             # Order matters: the same dedupe ID is a retry; then an earlier identical action whose
@@ -1029,7 +1095,8 @@ def check_rules(request, tool_name, tool_input, action_text=None, org="", policy
                 asks.append(("duplicate", f"The agent already made the same {kind} in this task."))
     elif scope and kind_s not in (None, "read"):
         # with a scope, other writes are recorded too, so their counts can be limited
-        entry = {"kind": kind_s, "n": 1, "amount": 0, "qty": 0, "econ": None, "id": act.dedupe_id, "status": "pending"}
+        entry = {"kind": kind_s, "n": 1, "amount": 0, "qty": 0, "econ": None, "id": act.dedupe_id, "status": "pending",
+                 "tool": tool_name or "", "at": evidence.to_epoch(at)}
 
     # Count
     prior_n, prior_amount, prior_qty = ledger.totals(session, key, kind) if kind and not retry_same_id else (0, 0, 0)

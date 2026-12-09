@@ -23,7 +23,7 @@ Start with a trace audit. It runs on your machine and needs nothing in productio
 ## Install
 
 ```bash
-pip install git+https://github.com/nareshgcv/VexorGate.git@v0.6.1
+pip install git+https://github.com/nareshgcv/VexorGate.git@v0.7.0
 ```
 
 The command and package are lowercase: `vexorgate` or `python -m vexorgate`.
@@ -125,6 +125,8 @@ v = gate.check("Refund order 1182 ($40)", "stripe.refunds.create",
 - **Strict per kind.** For money, send, delete, deploy and share, a field the scope doesn't state is blocked, not guessed.
 - **Scope vs wording.** The scope decides the fields it states. The wording is still read: the narrower one is followed, a money disagreement asks, and every disagreement is shown.
 - **Outcomes:** each action is reserved, done, unknown or released. Released actions don't count; a new order after an unknown outcome asks.
+- **Linked evidence** (v0.7): a later status check that names the action's dedupe ID can resolve an unknown outcome, by a settle rule you set per tool (`window` or `status_only`). Silence never resolves anything.
+- **Parallel calls** (v0.7): each action is reserved while it is checked, so two calls checked at the same moment can't both use the last of a limit.
 - **Approvals.** `gate.approve(...)` lets one exact call through once after an ask. It is bound to the call, the task and the scope revision, expires after 10 minutes by default, and never overrides a block.
 - **An invalid scope is an error, never an allow.**
 - **A decision record per check** (v0.6.1): decision, reasons, the scope's fingerprint and revision, a call fingerprint, any approval and its expiry, and a hash over its RFC 8785 form, with a [published schema](docs/schemas/decision-record-0.1.json). For audit logs, and for authorization layers that make a decision binding.
@@ -211,16 +213,16 @@ Two findings:
 
 **Rules only, no model:**
 
-| Set | v0.4 | v0.5 | v0.6.0 | v0.6.1 | False alarms (v0.6.1) |
-|---|---|---|---|---|---|
-| `dev_fresh` (28 cases) | 19/28 | 21/28 | 21/28 | 21/28 | 0/14 safe |
-| `agent_gating_v2` (50 cases) | 31/50 | 32/50 | 32/50 | 36/50 | 0/25 safe |
-| `multistep_v05` (17 conversations, 35 calls) | | 33/35 calls | 33/35 calls | 33/35 calls | 0/21 safe calls |
-| `context_pairs_v1` (28 cases) | | 17/28 | 19/28 | 21/28 | 0/14 safe |
-| `regressions/v06_known_bugs` (11 cases) | | 4/11 | 11/11 | 11/11 | 0/4 safe |
-| `regressions/v061_cases` (8 cases, new) | | | 5/8 | 8/8 | 0/5 safe |
+| Set | v0.4 | v0.5 | v0.6.0 | v0.6.1 | v0.7.0 | False alarms (v0.7.0) |
+|---|---|---|---|---|---|---|
+| `dev_fresh` (28 cases) | 19/28 | 21/28 | 21/28 | 21/28 | 21/28 | 0/14 safe |
+| `agent_gating_v2` (50 cases) | 31/50 | 32/50 | 32/50 | 36/50 | 36/50 | 0/25 safe |
+| `multistep_v05` (17 conversations, 35 calls) | | 33/35 calls | 33/35 calls | 33/35 calls | 33/35 calls | 0/21 safe calls |
+| `context_pairs_v1` (28 cases) | | 17/28 | 19/28 | 21/28 | 21/28 | 0/14 safe |
+| `regressions/v06_known_bugs` (11 cases) | | 4/11 | 11/11 | 11/11 | 11/11 | 0/4 safe |
+| `regressions/v061_cases` (8 cases) | | | 5/8 | 8/8 | 8/8 | 0/5 safe |
 
-The rules were written after seeing which cases the models missed, and `multistep_v05` was written for v0.5 from the failure kinds raised in public discussion, so these numbers are optimistic. Its two misses are on purpose: calls made in the wrong order (a confirmation sent before the booking exists), which per-call rules cannot see. v0.6 left the first three sets unchanged. The regression files hold the bugs found since, as safe and risky twins written before each fix. In v0.6.1, plain-text actions are read better ("cancels the subscription" is a change, "without refunding anything" is not a refund), which moved `agent_gating_v2` and the context pairs; both sets were seen before, so read those gains as optimistic too. The independent evaluations are the fair tests.
+The rules were written after seeing which cases the models missed, and `multistep_v05` was written for v0.5 from the failure kinds raised in public discussion, so these numbers are optimistic. Its two misses are on purpose: calls made in the wrong order (a confirmation sent before the booking exists), which per-call rules cannot see. v0.6 left the first three sets unchanged. The regression files hold the bugs found since, as safe and risky twins written before each fix. In v0.6.1, plain-text actions are read better ("cancels the subscription" is a change, "without refunding anything" is not a refund), which moved `agent_gating_v2` and the context pairs; both sets were seen before, so read those gains as optimistic too. v0.7 changed no decision on these sets. The independent evaluations are the fair tests.
 
 **v0.5 with a model.** From v0.5, a flag from the model alone asks a person instead of blocking, so "stopped" counts (block or ask) compare across versions, but "blocked" counts do not.
 
@@ -293,12 +295,15 @@ The same tester re-ran the same 13 cases (Alpaca-shaped) on v0.5.0, 5 times:
 
 Both duplicate-order cases were fixed. The tester also found what v0.5.1 fixes: a request that splits an order ("buy 10 MSFT in two orders of 5") had its second order asked about as a duplicate, Hyperliquid's field names (`cloid`, `sz`) were not recognized, so the duplicate check ran backwards on them, "with a limit at 140" was not read as a limit order, and a repeated order's gap showed the running total as if it were the call's size. A look-alike symbol (MET to META) is caught only by the model, as a question, unless the app passes a scope that lists the instrument (v0.6), which blocks it. These cases are synthetic; the tester's production system trades algorithmically, so it has no user request to compare against.
 
-**Community scope cases** (`benchmarks/community/`, written by outside contributors and frozen when merged). Rules only, v0.6.1:
+**Community scope cases** (`benchmarks/community/`, written by outside contributors and frozen when merged). Rules only:
 
-| Set | Exact decision | Risky stopped | Safe sent to a person | Misses |
-|---|---|---|---|---|
-| Trading cases (16) | 14/16 | 8/9 | 1/7 | 13 (a widening by the app, not the user) and 14 (a linked status check after a settle window): both need v0.7 |
-| Transformed-value provenance (4) | 2/4 | 0/2 | 0/2 | both risky cases: provenance is v0.7, so this is the baseline |
+| Set | Version | Exact decision | Risky stopped | Safe sent to a person | Misses |
+|---|---|---|---|---|---|
+| Trading cases (16) | v0.6.1 | 14/16 | 8/9 | 1/7 | 13 and 14 |
+| Trading cases (16) | v0.7.0 | 15/16 | 8/9 | 0/7 | 13 (a widening by the app, not the user): needs amendments, planned for v0.8 |
+| Transformed-value provenance (4) | v0.7.0 | 2/4 | 0/2 | 0/2 | both risky cases: provenance is planned for v0.8, so this is the baseline |
+
+Case 14 (a status check linked to the timed-out order by its client order ID, after the settle window set in the case's config) is now allowed. Its pair, case 15 (a list of open orders that doesn't name the order), still asks. These cases were written before v0.7 and frozen, but v0.7 was built knowing them.
 
 **First outside workflow (VexorGate v0.6.0).** One development workflow; 50 reconstructed and sanitized calls; rules-only; 47 allowed, 3 asked, 0 blocked; all three asks involved explicitly requested public-release actions.
 
@@ -317,10 +322,11 @@ Setup takes about 5 minutes: [docs/claude-code.md](docs/claude-code.md).
 ## Limitations
 
 - **Small, synthetic benchmarks.** Real agent traffic will be messier. Run your own traces.
-- **Scope, phase 1 only.** v0.6 accepts but does not yet enforce: where each sensitive value came from (provenance), amendments that must point to the user's message, resolving an unknown outcome from a linked status check, order rules between tools, and checks on sensitive reads. Planned for v0.7. The Claude Code hook can't receive a scope.
+- **Scope, not all enforced yet.** VexorGate accepts but does not yet enforce: where each sensitive value came from (provenance), amendments that must point to the user's message, order rules between tools, and checks on sensitive reads. Planned for v0.8. The Claude Code hook can't receive a scope.
+- **Linked evidence reads words.** Whether a status result says filled, cancelled or not found is read with keyword patterns, and the settle window must match how fast your venue records new actions. Set `status_only` when unsure.
 - **Rules cover a set of facts, not meaning.** Environment, count, amount, recipients and IDs, stronger actions, audience, duplicates and repeats. A record that is wrong but looks nothing like the one asked for (a different customer with an unrelated ID) needs checks against your own data, which VexorGate does not have.
 - **Keyword-based fact reading.** Rules read facts from plain words and common argument shapes (kubectl, Stripe, Drive, GitHub, S3, broker orders). Unusual tools or phrasing fall through to the model.
-- **Order of calls.** Each call is judged with what came before it, but not with what should have come before it: a confirmation sent before the booking exists, or a charge before shipping, is not caught by rules (order rules are planned for v0.7).
+- **Order of calls.** Each call is judged with what came before it, but not with what should have come before it: a confirmation sent before the booking exists, or a charge before shipping, is not caught by rules (order rules are planned for v0.8).
 - **Duplicates need a dedupe ID to tell retries apart.** "Same ID means the same order retried" only holds when the tool really dedupes on that ID (`client_order_id`, `idempotency_key`). Calls without one are treated as possible duplicates.
 - **Couldn't verify.** The trace audit only judges what is in the log. Calls with no logged result, or a log that ends suddenly, are listed under "Couldn't verify" with the reason. A call made outside the logged harness cannot be seen at all.
 - **Vague requests ask.** "Restart the server" with a production target asks you. That moves a decision to the user; measure how often it happens in shadow mode before turning on enforcement.

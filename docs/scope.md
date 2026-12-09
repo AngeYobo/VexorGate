@@ -1,8 +1,8 @@
-# Structured scope (v0.6, phase 1)
+# Structured scope (v0.6, with v0.7 additions)
 
 A **scope** is one small record of what the current task allows. Your app passes it with each check. Without one, VexorGate reads the user's wording, as in v0.5.
 
-The design and the discussion behind it are in the scope proposal (draft 2.1). This page covers what v0.6 actually enforces.
+The design and the discussion behind it are in the scope proposal (draft 2.1). This page covers what v0.6 enforces and what v0.7 added: linked evidence with settle windows, and safe parallel calls.
 
 ## Principles
 
@@ -143,6 +143,35 @@ Every action that was not blocked has an outcome:
 
 `gate.settle(session, outcome, dedupe_id="c-77")` settles the action with that idempotency or client order ID, not just the last one. The old names `ok` and `failed` still work. In the trace audit, outcomes come from the logged tool results.
 
+**Parallel calls (v0.7).** The action is reserved during the check, under the same lock as the rules, before the model is asked. A second call checked at the same moment already sees the first in counts, totals and duplicate checks: two orders that each fit, but not together, give one allow and one block. A blocked action's reservation is voided and never counts.
+
+### Linked evidence and settle windows (v0.7)
+
+An `unknown` action stays unknown until something says what happened. From v0.7 that can be a **linked status check**: a later tool call whose arguments contain the action's dedupe ID (for example `broker.orders.status` with `{"client_order_id": "c-90"}`). A list of open orders that doesn't name the ID is not linked and resolves nothing.
+
+What the result can prove depends on the venue, so you set it **per tool, in your policy or a trace record's `"config"`**. It is never taken from tool output.
+
+```json
+"settle": {
+  "broker.orders.create": {"mode": "window", "seconds": 5},
+  "payouts.*":            {"mode": "status_only"}
+}
+```
+
+The short form `"settle_windows": {"broker.orders.create": 5}` means window mode. A pattern ending in `*` matches tool names that start with it.
+
+| Linked result says | `window` mode | `status_only` mode |
+|---|---|---|
+| filled, executed, succeeded, open, pending | done | done |
+| cancelled, rejected, expired, filled 0 | released | released |
+| not found | released, if checked at least `seconds` after the action; otherwise nothing | nothing |
+| anything else, or no result | nothing | nothing |
+
+- **Silence resolves nothing.** Waiting longer never turns unknown into done or released.
+- **Use `window` only when the venue records new actions within that time**, so "not found" after it really means the action never happened. For queued or asynchronous flows (payouts, bank transfers), use `status_only`.
+- Evidence only resolves `reserved` or `unknown` actions. It never reopens an action already settled, and tools without a settle rule are never resolved automatically.
+- With the gate: `gate.observe(session, tool_name, tool_input, result)`, after each tool call. The time defaults to the gate's clock; pass `at` (epoch seconds or ISO 8601) when replaying. `gate.check(..., at=...)` records when the action was made. The trace audit and the Claude Code hook call it for you.
+
 ## Approvals
 
 When VexorGate asks and a person approves:
@@ -210,13 +239,12 @@ From v0.6.1:
 - **Any change gets a new version** (for example `record_version` 0.2 with its own schema file), announced in the CHANGELOG.
 - **Across 0.x versions, fields are only added,** never renamed, removed or given a new meaning.
 
-## Not in v0.6 (phase 2, v0.7)
+## Not enforced yet (planned for v0.8)
 
 These fields are accepted and included in the fingerprint, but **not enforced yet**:
 
 - `provenance` (where each sensitive value came from)
 - `amendments` and `by` / `user_turn` (a widening must point to the user's message)
-- resolving an `unknown` outcome from a linked status check after a settle window
 - `order_rules`
 - checks on sensitive reads
 - running the model only for sensitive actions

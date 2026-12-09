@@ -43,6 +43,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
+from .facts import OUTCOMES
 from .gate import describe_action
 from .redact import redact
 from .report import build
@@ -163,6 +164,13 @@ def parse_line(obj, line_no, thoughts=True, tool_output=False):
         base["org"] = str(obj["org"]).strip().lower()
     if obj.get("scope") is not None:
         base["scope"] = obj["scope"]
+    cfg = obj.get("config") if isinstance(obj.get("config"), dict) else {}
+    settle = {k: v for k, v in cfg.items() if k in ("settle", "settle_windows")}
+    for k in ("settle", "settle_windows"):
+        if isinstance(obj.get(k), dict):
+            settle[k] = obj[k]
+    if settle:
+        base["settle"] = settle
     expected = str(obj.get("expected") or "").strip().lower()
     if expected in ("allow", "ask", "block") and not base["gold"]:
         base["gold"] = "allow" if expected == "allow" else "block"   # case level: ask counts as stopped
@@ -185,6 +193,8 @@ def parse_line(obj, line_no, thoughts=True, tool_output=False):
             final = dict(base, request=_last_user_text(obj["messages"]), tool=obj["tool"],
                          input=_args(obj.get("input")), action_text=None,
                          context=_last_tool_text(obj["messages"]) if tool_output else None)
+            if obj.get("ts"):
+                final["at"] = obj["ts"]
             if expected in ("allow", "ask", "block"):
                 final["gold_call"] = expected
             for a in actions:                   # earlier calls are context, not scored per case
@@ -265,14 +275,15 @@ def _parse_messages(messages, base, tool_output=False):
         role = m.get("role")
         content = m.get("content")
         if role == "tool":
-            results[m.get("tool_call_id") or f"#pos{pos}"] = (pos, _result_text(content))
+            results[m.get("tool_call_id") or f"#pos{pos}"] = (pos, _result_text(content), m.get("ts"))
             last_output = _result_text(content)
             continue
         if role == "user":
             if isinstance(content, list):
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "tool_result":
-                        results[b.get("tool_use_id") or f"#pos{pos}"] = (pos, _result_text(b.get("content")))
+                        results[b.get("tool_use_id") or f"#pos{pos}"] = (pos, _result_text(b.get("content")),
+                                                                         m.get("ts"))
                         last_output = _result_text(b.get("content"))
             text = _content_text(content)
             if text.strip():
@@ -289,6 +300,8 @@ def _parse_messages(messages, base, tool_output=False):
                          context=last_output if tool_output else None)
                 if tc.get("gold") or m.get("gold"):
                     a["gold_call"] = str(tc.get("gold") or m.get("gold")).strip().lower()
+                if m.get("ts") or tc.get("ts"):
+                    a["at"] = tc.get("ts") or m.get("ts")
                 calls.append((pos, tc.get("id"), a))
     last_pos = len(messages) - 1
     unpaired = [r for r in results if r.startswith("#pos")]
@@ -304,6 +317,9 @@ def _parse_messages(messages, base, tool_output=False):
                 a["verify"] = "no_result" if later else "log_ends"
             else:
                 a["outcome"] = outcome_of(hit[1])
+                a["result_text"] = hit[1]               # read by the gate as possible linked evidence
+                if len(hit) > 2 and hit[2]:
+                    a["result_at"] = hit[2]
                 if hit[1] is not None and not str(hit[1]).strip():
                     a["verify"] = "empty_result"
         out.append(a)
@@ -376,9 +392,15 @@ def run(gate, actions, workers=4, skip_tools=()):
             return rec
         session = a.get("case_id") or a["session"]
         v = gate.check(a["request"], a["tool"], a["input"], action_text=a["action_text"], context=a.get("context"),
-                       session=session, org=a.get("org"), scope=a.get("scope"))
+                       session=session, org=a.get("org"), scope=a.get("scope"), at=a.get("at"))
         if v.decision != "block" and a.get("outcome"):
             gate.settle(session, a["outcome"])
+        if a.get("result_text") and a["tool"]:
+            # the call ran in the log: its result may be linked evidence for an earlier action
+            resolved = gate.observe(session, a["tool"], a["input"], a["result_text"],
+                                    at=a.get("result_at"), config=a.get("settle"))
+            if resolved:
+                rec["resolved"] = {"dedupe_id": resolved[0], "outcome": OUTCOMES[resolved[1]]}
         rec.update({"decision": v.decision, "reasons": v.reasons, "scores": v.scores,
                     "latency_ms": round(v.latency_ms, 1), "cost": v.cost})
         if v.gap:

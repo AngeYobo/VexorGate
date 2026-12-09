@@ -26,6 +26,7 @@ import time
 from datetime import datetime, timezone
 
 from . import config
+from .audit import UNKNOWN_OUTCOME
 from .facts import Ledger
 from .gate import describe_action, gate_from_config
 from .redact import redact
@@ -197,9 +198,65 @@ def _looks_failed(response):
     return False
 
 
+def _hook_outcome(event, response):
+    """ok, failed or unknown for a finished tool call. A timeout or a lost response is unknown:
+    the action may or may not have happened, so it keeps counting until linked evidence or an
+    explicit settle says otherwise."""
+    if event == "PostToolUseFailure" or _looks_failed(response):
+        text = _response_text(response)
+        return "unknown" if UNKNOWN_OUTCOME.search(text) else "failed"
+    return "unknown" if UNKNOWN_OUTCOME.search(_response_text(response)) else "ok"
+
+
+# Other assistants send the same events with other field names (camelCase, or "BeforeTool").
+# Reading them costs nothing; blocking still answers in Claude Code's format, so with other
+# assistants use shadow mode unless their docs say they accept that answer.
+FIELD_ALIASES = {
+    "hook_event_name": ("hookEventName", "hook_event", "event"),
+    "session_id": ("sessionId", "session"),
+    "prompt": ("userPrompt", "user_prompt"),
+    "tool_name": ("toolName",),
+    "tool_input": ("toolInput", "tool_args", "toolArgs"),
+    "tool_response": ("toolResponse", "tool_output", "toolOutput", "tool_result", "toolResult"),
+    "transcript_path": ("transcriptPath",),
+}
+EVENT_ALIASES = {"pretooluse": "PreToolUse", "beforetool": "PreToolUse",
+                 "posttooluse": "PostToolUse", "aftertool": "PostToolUse",
+                 "posttoolusefailure": "PostToolUseFailure", "userpromptsubmit": "UserPromptSubmit"}
+
+
+def normalize_event(data):
+    """The hook input with Claude Code's field names, whatever spelling the assistant used."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    for name, aliases in FIELD_ALIASES.items():
+        if out.get(name) is None:
+            for a in aliases:
+                if data.get(a) is not None:
+                    out[name] = data[a]
+                    break
+    ev = out.get("hook_event_name")
+    if isinstance(ev, str):
+        out["hook_event_name"] = EVENT_ALIASES.get(ev.replace("_", "").replace("-", "").lower(), ev)
+    return out
+
+
+def _response_text(response):
+    if response is None:
+        return ""
+    if isinstance(response, str):
+        return response
+    try:
+        return json.dumps(response, ensure_ascii=False)[:4000]
+    except (TypeError, ValueError):
+        return str(response)[:4000]
+
+
 def handle(data, gate=None, cfg=None):
     """Process one hook event. Returns the JSON to print, or None."""
     cfg = cfg or config.load()
+    data = normalize_event(data)
     event = data.get("hook_event_name")
     session = data.get("session_id", "unknown")
 
@@ -213,8 +270,13 @@ def handle(data, gate=None, cfg=None):
         with _session_lock(session):
             data_ = _load_session(session)
             if "ledger" in data_:
-                failed = event == "PostToolUseFailure" or _looks_failed(data.get("tool_response"))
-                Ledger(data_["ledger"]).settle(session, "failed" if failed else "ok")
+                ledger = Ledger(data_["ledger"])
+                ledger.settle(session, _hook_outcome(event, data.get("tool_response")),
+                              tool=data.get("tool_name") or None)
+                # a status check's result can resolve an earlier action whose outcome was unknown
+                ledger.observe(session, data.get("tool_name", ""), data.get("tool_input", {}),
+                               _response_text(data.get("tool_response")), at=time.time(),
+                               config=cfg.get("policy") or {})
                 _save_session(session, data_)
         return None
 
@@ -293,7 +355,7 @@ def main():
         with contextlib.suppress(Exception):
             log({"ts": time.time(), "decision": "hook_error", "error": error})
         # fail closed: Claude Code runs the tool when the hook gives no answer
-        event = data.get("hook_event_name") if isinstance(data, dict) else None
+        event = normalize_event(data).get("hook_event_name") if isinstance(data, dict) else None
         with contextlib.suppress(Exception):
             if event in (None, "PreToolUse") and _enforcing():
                 print(json.dumps(enforce_output("error", [], detail=f"internal error: {type(e).__name__}")))

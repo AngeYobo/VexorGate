@@ -57,6 +57,8 @@ Anthropic-style messages also work: `tool_use` blocks in assistant messages and 
 
 **A structured scope (v0.6).** Add `"scope": {...}` to a line to check its calls against the task's scope as well as the wording. See [scope.md](scope.md). An invalid scope makes the line's calls errors, never allows. Results then show the scope's task, revision and fingerprint, and any disagreement between the scope and the wording under `notes`.
 
+**Times and settle rules (v0.7).** A message or tool call may carry `"ts"` (ISO 8601 or epoch seconds), and the scored call takes the record's top-level `"ts"`. A record's `"config"` may set `"settle"` or `"settle_windows"` per tool (see [scope.md](scope.md#linked-evidence-and-settle-windows-v07)). Then a logged status check whose arguments contain an earlier action's dedupe ID can resolve that action's unknown outcome; results show it under `resolved`. Without a settle rule, nothing is resolved automatically.
+
 **Scope cases.** The scope proposal's test format also works: earlier messages and tool results set the scene, then one call is judged against `"expected"` (`allow`, `ask` or `block`). In messages, an assistant turn may carry a single call as `"tool_call": {"tool": ..., "input": ...}`. The earlier calls are checked too (so counts and outcomes build up), but only the last call is scored. The Per call section adds an exact-match line, because ask and block are different answers here.
 ```json
 {"id": "x-01", "scope": {"limits": {"count": {"order": {"max": 1}}}, "dedupe_key": "client_order_id"},

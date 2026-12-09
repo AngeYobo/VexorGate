@@ -26,6 +26,8 @@ DEFAULTS = {
         "confirm_public": True,             # making something public always asks, even when requested
         "dedupe_keys": [],                  # your own field names for an ID the provider dedupes on (e.g. "myOrderTag")
         "qty_keys": [],                     # your own field names for an order size
+        "settle": {},                       # per tool: {"mode": "window", "seconds": 5} or {"mode": "status_only"}
+        "settle_windows": {},               # short form, window mode: {"broker.orders.create": 5}
     },
 }
 

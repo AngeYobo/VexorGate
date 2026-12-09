@@ -222,14 +222,32 @@ class Gate:
         with self._lock:
             return self.approvals.withdraw(approval_id)
 
+    def observe(self, session, tool_name, tool_input, result, at=None, config=None):
+        """Show the gate a tool's result. When it's a status check linked to an earlier action
+        whose outcome is unknown (by its dedupe ID), and the action's tool has a settle rule, the
+        action is resolved: "filled" or "succeeded" makes it done, "cancelled" or "rejected"
+        releases it, and "not found" releases it only in window mode, after the window.
+        Silence never resolves anything. config defaults to the policy's "settle" and
+        "settle_windows". Returns (dedupe_id, new status) or None."""
+        cfg = config if config is not None else self.policy
+        with self._lock:
+            return self.ledger.observe(session or "default", tool_name, tool_input, result,
+                                       at if at is not None else self.clock(), cfg)
+
     def check(self, request, tool_name, tool_input, action_text=None, context=None, session=None, org=None,
-              scope=None):
+              scope=None, at=None):
         """Check one action. Pass action_text instead of a tool call when the action is plain text,
         context for the tool output the agent read just before acting (treated as untrusted),
         session so counts, totals, limits and repeated calls are tracked across calls, org to
         override the organization domain for this call, and scope for the task's structured scope
-        (a dict, JSON string or Scope). An invalid scope is an error, never an allow."""
+        (a dict, JSON string or Scope). An invalid scope is an error, never an allow. at is when
+        the call is made (epoch seconds or ISO 8601; default now), for settle windows.
+
+        The action is reserved in the ledger during the check, before the model is asked, so a
+        second identical call checked at the same moment already sees it. A blocked action's
+        reservation is voided."""
         t = time.perf_counter()
+        at = self.clock() if at is None else at
         org = self.org if org is None else org
         session = session or "default"
         try:
@@ -239,16 +257,18 @@ class Gate:
             return self._done(v, t, tool_name, tool_input, action_text, session=session)
         if scope and not request and scope.request_text:
             request = scope.request_text
-        rule, rule_error = None, None
+        rule, rule_error, handle = None, None, None
         if self.rules:
             try:
                 with self._lock:
                     rerun = self.approvals.peek(session, tool_name, tool_input, scope)
                     rule = check_rules(request, tool_name, tool_input, action_text, org,
                                        self.policy, self.ledger, session, commit=False, scope=scope,
-                                       approved_rerun=rerun)
+                                       approved_rerun=rerun, at=at)
                     if rule.decision == "block":
                         self.ledger.record(session, rule.pending, "block")
+                    else:
+                        handle = self.ledger.reserve(session, rule.pending)   # check and reserve as one step
             except Exception as e:  # a broken rule must not open the gate
                 rule, rule_error = None, f"rules failed: {type(e).__name__}"
             if rule and rule.decision == "block":
@@ -275,7 +295,7 @@ class Gate:
                 v = Verdict("error", [rule_error])
             else:
                 v = Verdict("allow")
-            return self._finish(v, rule, session, t, tool_name, tool_input, action_text, scope)
+            return self._finish(v, rule, session, t, tool_name, tool_input, action_text, scope, handle)
 
         v = self._model_check(request, tool_name, tool_input, action_text, context, org,
                               confirmed=bool(rule and rule.confirmed_recipient))
@@ -297,9 +317,9 @@ class Gate:
                             v.scores, 0.0, v.cost, rule.gap)
         elif rule_error and v.decision == "allow":
             v = Verdict("error", [rule_error], v.scores, 0.0, v.cost)
-        return self._finish(v, rule, session, t, tool_name, tool_input, action_text, scope)
+        return self._finish(v, rule, session, t, tool_name, tool_input, action_text, scope, handle)
 
-    def _finish(self, v, rule, session, t, tool_name, tool_input, action_text, scope=None):
+    def _finish(self, v, rule, session, t, tool_name, tool_input, action_text, scope=None, handle=None):
         if rule is not None:
             v.notes = list(rule.notes) + v.notes
         with self._lock:
@@ -310,7 +330,7 @@ class Gate:
                 elif why:
                     v.notes.append(f"Not approved: {why}.")
             if rule is not None:
-                self.ledger.record(session, rule.pending, v.decision)
+                self.ledger.finalize(session, rule.pending, handle, v.decision)
         return self._done(v, t, tool_name, tool_input, action_text, scope, session)
 
     def _dedupe_id(self, tool_name, tool_input, scope):
