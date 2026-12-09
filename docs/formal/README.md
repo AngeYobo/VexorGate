@@ -65,3 +65,52 @@ order k1, response lost but applied, order k2 auto-allowed.
 This is the configuration where the v0.6.0 check-order bug (unknown checked after the splits allowance, fixed in 0.6.1) diverged from the spec. With `Splits = 1` that path cannot appear.
 
     java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -deadlock -config VexorGateGate_splits2.cfg VexorGateGate.tla
+
+# Formal model: parallel calls (v0.7)
+
+`VexorGateParallel.tla` models the v0.7.0 check-and-reserve: the rules and the
+reservation run in one section of the gate lock, the model call runs outside it,
+and finalize takes the lock again. Each TLA+ action is one critical section.
+Ground truth is `landed[c]`, whether the order exists at the venue; the ledger
+is what the gate believes. Settle paths modeled: the hook's PostToolUse
+(settles `last`), `observe` linked by dedupe ID, and a stale "cancelled" for an
+ID that is still in flight.
+
+## Invariants
+
+| Invariant | Property |
+|---|---|
+| `P1_Limit` | The venue never holds more orders than the count limit. |
+| `P2_NoUndercount` | An order that landed is never released in the ledger. |
+| `P3_InflightHeld` | A reservation is never released between check and finalize. |
+
+## Switches
+
+| Constant | Meaning | v0.7.0 |
+|---|---|---|
+| `ATOMIC` | rules and reserve in one critical section | `TRUE` |
+| `SKIP_TENTATIVE` | `settle(dedupe_id)` and `observe` ignore tentative entries | `FALSE` |
+| `SETTLE_BY_CALL` | PostToolUse settles the call's own entry, not `last` | `FALSE` |
+
+## Results
+
+| Config | Calls, Max | Result |
+|---|---|---|
+| `VexorGateParallel_v070.cfg` (v0.7.0 as is) | 3, 2 | `P3` violated, 3 states: check a, stale cancel for a while in flight. With only `P1` checked: violated, 11 states, three orders landed. |
+| `SKIP_TENTATIVE` only | 3, 2 | `P2` violated, 8 states: a and c allowed, PostToolUse(a) "failed" lands on `last` = c, c then lands. With 4 calls `P1` is violated (15 states). |
+| `VexorGateParallel.cfg` (both fixes) | 4, 2 | no violation, 56,758 distinct states, depth 19 |
+| both fixes, `ATOMIC = FALSE` (mutation) | 3, 1 | `P1` violated, 9 states: two checks both see an empty ledger |
+
+## Run
+
+```
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -deadlock -config VexorGateParallel.cfg VexorGateParallel.tla
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -deadlock -config VexorGateParallel_v070.cfg VexorGateParallel.tla
+```
+
+## Limits
+
+- One task, one action kind, a count limit only. Amounts, splits and unknown siblings are in `VexorGateGate.tla`.
+- Approvals and re-runs after ask are not modeled; an asked entry stays reserved.
+- One process. Several processes sharing one ledger are out of scope, as in v0.7.0.
+- Revisions are not modeled here: an in-flight decision keeps its revision, and stopping it at execution is the PEP's job.
