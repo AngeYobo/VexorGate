@@ -3,9 +3,13 @@
    lock, model call outside the lock, finalize under the lock, and the settle
    paths that can land in between.
 
-   Every action below is one critical section of Gate._lock (or of the hook's
-   session lock), so each step is atomic. The slow model call is the gap
-   between Check and Finalize.
+   Every action below is one critical section of Gate._lock, so each step is
+   atomic. The slow model call is the gap between Check and Finalize. That gap
+   is only open to other steps in apps that share one Gate across threads: the
+   Claude Code hook holds its session lock for the whole check, so there a
+   check and its finalize are never interleaved with another call's steps. The
+   model allows the extra orderings anyway, which only adds behaviours, so
+   what is safe here is also safe for the hook.
 
    Ground truth: landed[c] says whether the order really exists at the venue.
    The ledger is what the gate believes. The safety question is whether the
